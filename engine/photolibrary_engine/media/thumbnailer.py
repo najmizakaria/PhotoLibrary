@@ -29,6 +29,7 @@ class ThumbnailResult:
     md_relpath: str | None
     placeholder_data_uri: str | None
     blur_score: float | None
+    phash: str | None
     status: str  # 'done' | 'skipped' | 'failed'
     error: str | None = None
 
@@ -40,6 +41,23 @@ def thumbnail_relative_paths(media_id: str) -> tuple[str, str]:
     shard_b = clean[2:4] if len(clean) >= 4 else "00"
     prefix = f"{shard_a}/{shard_b}/{media_id}"
     return f"{prefix}_sm.webp", f"{prefix}_md.webp"
+
+
+def compute_dhash(img_rgb: Image.Image) -> str:
+    """Compute a 64-bit perceptual difference hash (16 hex chars) for near-duplicate grouping."""
+    gray = img_rgb.convert("L").resize((9, 8), Image.Resampling.LANCZOS)
+    if hasattr(gray, "get_flattened_data"):
+        pixels = list(gray.get_flattened_data())
+    else:
+        pixels = list(gray.getdata())
+    bits = 0
+    for row in range(8):
+        row_offset = row * 9
+        for col in range(8):
+            left = pixels[row_offset + col]
+            right = pixels[row_offset + col + 1]
+            bits = (bits << 1) | (1 if left > right else 0)
+    return f"{bits:016x}"
 
 
 def _compute_blur_score(img_rgb: Image.Image) -> float:
@@ -129,6 +147,7 @@ def generate_thumbnails(
                     md_relpath=None,
                     placeholder_data_uri=None,
                     blur_score=None,
+                    phash=None,
                     status="skipped",
                     error="ffmpeg not available for video poster generation",
                 )
@@ -147,12 +166,14 @@ def generate_thumbnails(
         _write_resized_webp(working, MD_MAX_EDGE, md_abs, quality=84)
         placeholder = _encode_micro_placeholder(rgb_for_metrics)
         blur_score = _compute_blur_score(rgb_for_metrics)
+        phash = compute_dhash(rgb_for_metrics) if media_type == "photo" else None
 
         return ThumbnailResult(
             sm_relpath=sm_rel,
             md_relpath=md_rel,
             placeholder_data_uri=placeholder,
             blur_score=blur_score,
+            phash=phash,
             status="done",
         )
     except Exception as exc:
@@ -161,6 +182,7 @@ def generate_thumbnails(
             md_relpath=None,
             placeholder_data_uri=None,
             blur_score=None,
+            phash=None,
             status="failed",
             error=str(exc),
         )

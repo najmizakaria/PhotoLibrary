@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from "react";
-import { Folder, FolderOpen, FolderPlus, HardDrive, RefreshCw, Trash2 } from "lucide-react";
+import { Download, Folder, FolderOpen, FolderPlus, HardDrive, RefreshCw, Trash2 } from "lucide-react";
 import type { MediaSource, SourceType, SyncStatus } from "../api/types";
+import { ImportWizardModal } from "./ImportWizardModal";
 
 interface SourcesViewProps {
   sources: MediaSource[];
@@ -31,6 +32,7 @@ export function SourcesView({
   const [sourceType, setSourceType] = useState<SourceType>("managed");
   const [rootPath, setRootPath] = useState("");
   const [picking, setPicking] = useState(false);
+  const [showImport, setShowImport] = useState(false);
 
   const isSyncActive =
     sync.state === "running" || sync.state === "paused" || sync.state === "cancelling";
@@ -78,15 +80,25 @@ export function SourcesView({
           </p>
         </div>
         {sources.length > 0 && (
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={() => onSyncSource()}
-            disabled={isSyncActive}
-          >
-            <RefreshCw size={15} className={isSyncActive ? "spin" : ""} aria-hidden="true" />
-            {isSyncActive ? "Syncing..." : "Sync All Sources"}
-          </button>
+          <div style={{ display: "flex", gap: 10 }}>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => setShowImport(true)}
+            >
+              <Download size={15} aria-hidden="true" />
+              Import Copy-In...
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => onSyncSource()}
+              disabled={isSyncActive}
+            >
+              <RefreshCw size={15} className={isSyncActive ? "spin" : ""} aria-hidden="true" />
+              {isSyncActive ? "Syncing..." : "Sync All Sources"}
+            </button>
+          </div>
         )}
       </header>
 
@@ -253,6 +265,15 @@ export function SourcesView({
           </div>
         )}
       </section>
+
+      {showImport && (
+        <ImportWizardModal
+          sources={sources}
+          onPickFolder={onPickFolder}
+          onClose={() => setShowImport(false)}
+          onImported={() => onSyncSource()}
+        />
+      )}
     </div>
   );
 }

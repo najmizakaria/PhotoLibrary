@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from ..db.connection import DatabaseManager
+from ..media.geocoder import format_geo_text, reverse_geocode_coords
 from ..media.metadata import extract_metadata
 from ..media.thumbnailer import generate_thumbnails
 from ..media.tools import find_tool
@@ -319,6 +320,8 @@ class SyncEngine:
 
         # Pair companion Live Photos (e.g., IMG_1234.HEIC + IMG_1234.MOV in same folder)
         self._pair_live_photos(src_id)
+        # Backfill offline reverse geocoding for existing GPS media missing geo names
+        self._backfill_offline_geo(src_id)
         self._mark_source_online(src_id, completed=True)
 
     def _mark_source_online(self, src_id: str, *, completed: bool) -> None:
@@ -505,6 +508,12 @@ class SyncEngine:
         # Case B / C: New or modified file
         content_hash = compute_sha256(item.abs_path)
         meta = extract_metadata(item.abs_path, item.media_type, item.mtime_ns)
+        geo = reverse_geocode_coords(meta.gps_lat, meta.gps_lon)
+        geo_country = geo.country if geo else None
+        geo_state = geo.state if geo else None
+        geo_city = geo.city if geo else None
+        geo_locality = geo.locality if geo else None
+        geo_text = format_geo_text(geo_country, geo_state, geo_city, geo_locality)
         now = _utc_now()
 
         if existing_at_path is not None:
@@ -524,6 +533,7 @@ class SyncEngine:
                     UPDATE media_items
                     SET file_name = ?, extension = ?, media_type = ?,
                         size_bytes = ?, mtime_ns = ?, fast_hash = ?, content_hash = ?,
+                        phash = COALESCE(?, phash),
                         width = ?, height = ?, orientation = ?, duration_ms = ?,
                         captured_at_utc = CASE
                             WHEN date_source = 'user_override' THEN captured_at_utc
@@ -538,6 +548,10 @@ class SyncEngine:
                             ELSE ?
                         END,
                         gps_lat = ?, gps_lon = ?,
+                        geo_country = COALESCE(geo_country, ?),
+                        geo_state = COALESCE(geo_state, ?),
+                        geo_city = COALESCE(geo_city, ?),
+                        geo_locality = COALESCE(geo_locality, ?),
                         thumbhash = COALESCE(?, thumbhash),
                         thumb_sm_relpath = COALESCE(?, thumb_sm_relpath),
                         thumb_md_relpath = COALESCE(?, thumb_md_relpath),
@@ -554,6 +568,7 @@ class SyncEngine:
                         item.mtime_ns,
                         fast_hash,
                         content_hash,
+                        thumb.phash,
                         meta.width,
                         meta.height,
                         meta.orientation,
@@ -563,6 +578,10 @@ class SyncEngine:
                         meta.date_source,
                         meta.gps_lat,
                         meta.gps_lon,
+                        geo_country,
+                        geo_state,
+                        geo_city,
+                        geo_locality,
                         thumb.placeholder_data_uri,
                         thumb.sm_relpath,
                         thumb.md_relpath,
@@ -573,8 +592,13 @@ class SyncEngine:
                 )
                 self._upsert_exif_and_pipeline(conn, media_id, meta, thumb, now)
                 conn.execute(
-                    "UPDATE media_fts SET file_name = ? WHERE media_id = ?;",
-                    (item.file_name, media_id),
+                    """
+                    UPDATE media_fts
+                    SET file_name = ?,
+                        geo_text = CASE WHEN geo_text = '' THEN ? ELSE geo_text END
+                    WHERE media_id = ?;
+                    """,
+                    (item.file_name, geo_text, media_id),
                 )
             stats.updated += 1
             return
@@ -595,19 +619,19 @@ class SyncEngine:
                 """
                 INSERT INTO media_items (
                     id, source_id, relative_path, file_name, extension, media_type,
-                    size_bytes, mtime_ns, fast_hash, content_hash,
+                    size_bytes, mtime_ns, fast_hash, content_hash, phash,
                     width, height, orientation, duration_ms,
                     captured_at_utc, captured_tz_offset, date_source,
-                    gps_lat, gps_lon,
+                    gps_lat, gps_lon, geo_country, geo_state, geo_city, geo_locality,
                     thumbhash, thumb_sm_relpath, thumb_md_relpath, blur_score,
                     availability, created_at, updated_at
                 )
                 VALUES (
                     ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?,
                     ?, ?, ?, ?,
                     ?, ?, ?,
-                    ?, ?,
+                    ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?,
                     'available', ?, ?
                 );
@@ -623,6 +647,7 @@ class SyncEngine:
                     item.mtime_ns,
                     fast_hash,
                     content_hash,
+                    thumb.phash,
                     meta.width,
                     meta.height,
                     meta.orientation,
@@ -632,6 +657,10 @@ class SyncEngine:
                     meta.date_source,
                     meta.gps_lat,
                     meta.gps_lon,
+                    geo_country,
+                    geo_state,
+                    geo_city,
+                    geo_locality,
                     thumb.placeholder_data_uri,
                     thumb.sm_relpath,
                     thumb.md_relpath,
@@ -646,9 +675,9 @@ class SyncEngine:
                 INSERT INTO media_fts (
                     media_id, file_name, user_caption, geo_text, people_text, album_text, ocr_text
                 )
-                VALUES (?, ?, '', '', '', '', '');
+                VALUES (?, ?, '', ?, '', '', '');
                 """,
-                (media_id, item.file_name),
+                (media_id, item.file_name, geo_text),
             )
         stats.added += 1
 
@@ -696,19 +725,21 @@ class SyncEngine:
                 json.dumps(meta.raw_exif) if meta.raw_exif else None,
             ),
         )
+        phash_state = "done" if thumb.phash else "skipped"
         conn.execute(
             """
             INSERT INTO media_pipeline_state (
-                media_id, metadata_state, thumb_state, last_error, updated_at
+                media_id, metadata_state, thumb_state, phash_state, last_error, updated_at
             )
-            VALUES (?, 'done', ?, ?, ?)
+            VALUES (?, 'done', ?, ?, ?, ?)
             ON CONFLICT(media_id) DO UPDATE SET
                 metadata_state = 'done',
                 thumb_state = excluded.thumb_state,
+                phash_state = excluded.phash_state,
                 last_error = excluded.last_error,
                 updated_at = excluded.updated_at;
             """,
-            (media_id, thumb.status, thumb.error, now),
+            (media_id, thumb.status, phash_state, thumb.error, now),
         )
 
     def _generate_and_store_thumbnail(
@@ -792,4 +823,51 @@ class SyncEngine:
                 conn.executemany(
                     "UPDATE media_items SET live_photo_group_id = ? WHERE id = ?;",
                     updates,
+                )
+
+    def _backfill_offline_geo(self, src_id: str) -> None:
+        """Populate offline Country/State/City for GPS items indexed before M2."""
+        with self._db.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, gps_lat, gps_lon
+                FROM media_items
+                WHERE source_id = ?
+                  AND gps_lat IS NOT NULL
+                  AND gps_lon IS NOT NULL
+                  AND geo_country IS NULL;
+                """,
+                (src_id,),
+            ).fetchall()
+
+        if not rows:
+            return
+
+        now = _utc_now()
+        media_updates: list[tuple[str | None, str | None, str | None, str | None, str, str]] = []
+        fts_updates: list[tuple[str, str]] = []
+        for row in rows:
+            geo = reverse_geocode_coords(float(row["gps_lat"]), float(row["gps_lon"]))
+            if geo is None:
+                continue
+            mid = str(row["id"])
+            media_updates.append((geo.country, geo.state, geo.city, geo.locality, now, mid))
+            fts_updates.append(
+                (format_geo_text(geo.country, geo.state, geo.city, geo.locality), mid)
+            )
+
+        if media_updates:
+            with self._db.transaction() as conn:
+                conn.executemany(
+                    """
+                    UPDATE media_items
+                    SET geo_country = ?, geo_state = ?, geo_city = ?, geo_locality = ?,
+                        updated_at = ?
+                    WHERE id = ?;
+                    """,
+                    media_updates,
+                )
+                conn.executemany(
+                    "UPDATE media_fts SET geo_text = ? WHERE media_id = ?;",
+                    fts_updates,
                 )

@@ -138,6 +138,10 @@ class EngineRuntimeConfig(BaseModel):
         return self.app_data_root / "GeoData"
 
     @property
+    def quarantine_dir(self) -> Path:
+        return self.app_data_root / "Quarantine"
+
+    @property
     def logs_dir(self) -> Path:
         return self.app_data_root / "Logs"
 

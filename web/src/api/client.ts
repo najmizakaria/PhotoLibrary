@@ -1,11 +1,21 @@
 import type {
+  Album,
+  AlbumType,
+  DuplicateGroup,
+  DuplicateMatchType,
+  DuplicateScanResult,
   EngineEvent,
   EngineStatus,
   FolderPickResult,
+  ImportExecuteResult,
+  ImportPreview,
+  LibraryFacets,
   MediaDetail,
   MediaListResponse,
+  MediaPatch,
   MediaSource,
   MediaType,
+  SmartAlbumFilter,
   SourceType,
   SyncStatus,
   TimelineBucket,
@@ -128,6 +138,11 @@ export const engineApi = {
     media_type?: MediaType | null;
     year_month?: string | null;
     search?: string | null;
+    favorites_only?: boolean;
+    show_hidden?: boolean;
+    album_id?: string | null;
+    geo_state?: string | null;
+    camera?: string | null;
   }): Promise<MediaListResponse> {
     const query = new URLSearchParams();
     if (params.limit !== undefined) query.set("limit", String(params.limit));
@@ -136,6 +151,11 @@ export const engineApi = {
     if (params.media_type) query.set("media_type", params.media_type);
     if (params.year_month) query.set("year_month", params.year_month);
     if (params.search && params.search.trim()) query.set("search", params.search.trim());
+    if (params.favorites_only) query.set("favorites_only", "true");
+    if (params.show_hidden) query.set("show_hidden", "true");
+    if (params.album_id) query.set("album_id", params.album_id);
+    if (params.geo_state) query.set("geo_state", params.geo_state);
+    if (params.camera) query.set("camera", params.camera);
     const qs = query.toString();
     return requestJson<MediaListResponse>(qs ? `/api/v1/media?${qs}` : "/api/v1/media");
   },
@@ -143,18 +163,140 @@ export const engineApi = {
   listMediaBuckets(params: {
     source_id?: string | null;
     media_type?: MediaType | null;
+    favorites_only?: boolean;
+    geo_state?: string | null;
   }): Promise<TimelineBucket[]> {
     const query = new URLSearchParams();
     if (params.source_id) query.set("source_id", params.source_id);
     if (params.media_type) query.set("media_type", params.media_type);
+    if (params.favorites_only) query.set("favorites_only", "true");
+    if (params.geo_state) query.set("geo_state", params.geo_state);
     const qs = query.toString();
     return requestJson<TimelineBucket[]>(
       qs ? `/api/v1/media/buckets?${qs}` : "/api/v1/media/buckets",
     );
   },
 
+  getFacets(): Promise<LibraryFacets> {
+    return requestJson<LibraryFacets>("/api/v1/media/facets");
+  },
+
   getMediaDetail(mediaId: string): Promise<MediaDetail> {
     return requestJson<MediaDetail>(`/api/v1/media/${encodeURIComponent(mediaId)}`);
+  },
+
+  updateMediaMetadata(mediaId: string, patch: MediaPatch): Promise<MediaDetail> {
+    return requestJson<MediaDetail>(`/api/v1/media/${encodeURIComponent(mediaId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    });
+  },
+
+  batchUpdateMedia(input: {
+    media_ids: string[];
+    is_favorite?: boolean;
+    is_hidden?: boolean;
+  }): Promise<{ updated_count: number }> {
+    return requestJson<{ updated_count: number }>("/api/v1/media/batch", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  },
+
+  deleteOriginal(mediaId: string): Promise<{
+    media_id: string;
+    mode: string;
+    original_path: string;
+    quarantine_path: string | null;
+  }> {
+    return requestJson(`/api/v1/media/${encodeURIComponent(mediaId)}/delete-original`, {
+      method: "POST",
+      body: JSON.stringify({ confirm: true }),
+    });
+  },
+
+  // --- Albums ---
+
+  listAlbums(): Promise<Album[]> {
+    return requestJson<Album[]>("/api/v1/albums");
+  },
+
+  createAlbum(input: {
+    title: string;
+    description?: string | null;
+    album_type: AlbumType;
+    smart_filter?: SmartAlbumFilter | null;
+  }): Promise<Album> {
+    return requestJson<Album>("/api/v1/albums", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  },
+
+  deleteAlbum(albumId: string): Promise<void> {
+    return requestJson<void>(`/api/v1/albums/${encodeURIComponent(albumId)}`, {
+      method: "DELETE",
+    });
+  },
+
+  addItemsToAlbum(albumId: string, mediaIds: string[]): Promise<{ affected_count: number }> {
+    return requestJson<{ affected_count: number }>(
+      `/api/v1/albums/${encodeURIComponent(albumId)}/items`,
+      {
+        method: "POST",
+        body: JSON.stringify({ media_ids: mediaIds }),
+      },
+    );
+  },
+
+  removeItemsFromAlbum(albumId: string, mediaIds: string[]): Promise<{ affected_count: number }> {
+    return requestJson<{ affected_count: number }>(
+      `/api/v1/albums/${encodeURIComponent(albumId)}/items`,
+      {
+        method: "DELETE",
+        body: JSON.stringify({ media_ids: mediaIds }),
+      },
+    );
+  },
+
+  // --- Duplicates ---
+
+  scanDuplicates(maxHamming = 8): Promise<DuplicateScanResult> {
+    return requestJson<DuplicateScanResult>("/api/v1/duplicates/scan", {
+      method: "POST",
+      body: JSON.stringify({ max_hamming: maxHamming }),
+    });
+  },
+
+  listDuplicates(matchType?: DuplicateMatchType | null): Promise<DuplicateGroup[]> {
+    const qs = matchType ? `?match_type=${encodeURIComponent(matchType)}` : "";
+    return requestJson<DuplicateGroup[]>(`/api/v1/duplicates${qs}`);
+  },
+
+  dismissDuplicateGroup(groupId: string): Promise<void> {
+    return requestJson<void>(`/api/v1/duplicates/${encodeURIComponent(groupId)}/dismiss`, {
+      method: "POST",
+    });
+  },
+
+  // --- Copy-In Importer ---
+
+  previewImport(importDir: string): Promise<ImportPreview> {
+    return requestJson<ImportPreview>("/api/v1/import/preview", {
+      method: "POST",
+      body: JSON.stringify({ import_dir: importDir }),
+    });
+  },
+
+  executeImport(input: {
+    import_dir: string;
+    target_source_id: string;
+    auto_sync?: boolean;
+  }): Promise<ImportExecuteResult> {
+    return requestJson<ImportExecuteResult>("/api/v1/import/execute", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
   },
 
   pickFolder(): Promise<FolderPickResult> {

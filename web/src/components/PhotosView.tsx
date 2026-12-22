@@ -1,8 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowLeft,
+  Check,
+  CheckSquare,
+  EyeOff,
   Film,
+  FolderMinus,
   FolderPlus,
+  Heart,
   Image as ImageIcon,
+  MapPin,
   Play,
   RefreshCw,
   Search,
@@ -12,9 +19,12 @@ import {
 } from "lucide-react";
 import { engineApi, mediaThumbUrl } from "../api/client";
 import type {
+  Album,
+  LibraryFacets,
   MediaItem,
   MediaSource,
   MediaType,
+  SafeDeleteMode,
   SyncStatus,
   TimelineBucket,
 } from "../api/types";
@@ -23,6 +33,10 @@ import { SyncBar } from "./SyncBar";
 
 interface PhotosViewProps {
   sources: MediaSource[];
+  albums: Album[];
+  facets: LibraryFacets | null;
+  activeAlbum: Album | null;
+  safeDeleteMode: SafeDeleteMode;
   sync: SyncStatus;
   refreshSignal: number;
   onStartSync: (sourceId?: string) => void;
@@ -30,6 +44,8 @@ interface PhotosViewProps {
   onResumeSync: () => void;
   onCancelSync: () => void;
   onGoToSources: () => void;
+  onExitAlbum: () => void;
+  onLibraryChanged: () => void;
 }
 
 const PAGE_SIZE = 120;
@@ -63,6 +79,10 @@ function formatDurationShort(ms: number | null): string {
 
 export function PhotosView({
   sources,
+  albums,
+  facets,
+  activeAlbum,
+  safeDeleteMode,
   sync,
   refreshSignal,
   onStartSync,
@@ -70,6 +90,8 @@ export function PhotosView({
   onResumeSync,
   onCancelSync,
   onGoToSources,
+  onExitAlbum,
+  onLibraryChanged,
 }: PhotosViewProps) {
   const [items, setItems] = useState<MediaItem[]>([]);
   const [total, setTotal] = useState(0);
@@ -82,16 +104,43 @@ export function PhotosView({
   const [sourceFilter, setSourceFilter] = useState<string>("");
   const [typeFilter, setTypeFilter] = useState<MediaType | "">("");
   const [monthFilter, setMonthFilter] = useState<string>("");
+  const [stateFilter, setStateFilter] = useState<string>("");
+  const [cameraFilter, setCameraFilter] = useState<string>("");
+  const [favoritesOnly, setFavoritesOnly] = useState(false);
+  const [showHidden, setShowHidden] = useState(false);
   const [searchInput, setSearchInput] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
 
+  // Multi-select curation state
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [targetAlbumId, setTargetAlbumId] = useState<string>("");
+  const [batchMessage, setBatchMessage] = useState<string | null>(null);
+
   const loadMoreRef = useRef<HTMLDivElement | null>(null);
+  const manualAlbums = useMemo(
+    () => albums.filter((a) => a.album_type === "manual"),
+    [albums],
+  );
+
+  useEffect(() => {
+    if (!targetAlbumId && manualAlbums.length > 0) {
+      setTargetAlbumId(manualAlbums[0].id);
+    }
+  }, [manualAlbums, targetAlbumId]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => setDebouncedSearch(searchInput), 220);
     return () => window.clearTimeout(timer);
   }, [searchInput]);
+
+  useEffect(() => {
+    // Reset selection when changing active album context
+    setSelectMode(false);
+    setSelectedIds(new Set());
+    setBatchMessage(null);
+  }, [activeAlbum?.id]);
 
   const loadFirstPage = useCallback(async () => {
     setLoading(true);
@@ -104,10 +153,17 @@ export function PhotosView({
           media_type: typeFilter || null,
           year_month: monthFilter || null,
           search: debouncedSearch || null,
+          favorites_only: favoritesOnly,
+          show_hidden: showHidden,
+          album_id: activeAlbum?.id ?? null,
+          geo_state: stateFilter || null,
+          camera: cameraFilter || null,
         }),
         engineApi.listMediaBuckets({
           source_id: sourceFilter || null,
           media_type: typeFilter || null,
+          favorites_only: favoritesOnly,
+          geo_state: stateFilter || null,
         }),
       ]);
       setItems(page.items);
@@ -120,7 +176,17 @@ export function PhotosView({
     } finally {
       setLoading(false);
     }
-  }, [debouncedSearch, monthFilter, sourceFilter, typeFilter]);
+  }, [
+    activeAlbum?.id,
+    cameraFilter,
+    debouncedSearch,
+    favoritesOnly,
+    monthFilter,
+    showHidden,
+    sourceFilter,
+    stateFilter,
+    typeFilter,
+  ]);
 
   useEffect(() => {
     void loadFirstPage();
@@ -137,6 +203,11 @@ export function PhotosView({
         media_type: typeFilter || null,
         year_month: monthFilter || null,
         search: debouncedSearch || null,
+        favorites_only: favoritesOnly,
+        show_hidden: showHidden,
+        album_id: activeAlbum?.id ?? null,
+        geo_state: stateFilter || null,
+        camera: cameraFilter || null,
       });
       setItems((prev) => [...prev, ...page.items]);
       setTotal(page.total);
@@ -144,9 +215,21 @@ export function PhotosView({
     } finally {
       setLoadingMore(false);
     }
-  }, [debouncedSearch, hasMore, items.length, loadingMore, monthFilter, sourceFilter, typeFilter]);
+  }, [
+    activeAlbum?.id,
+    cameraFilter,
+    debouncedSearch,
+    favoritesOnly,
+    hasMore,
+    items.length,
+    loadingMore,
+    monthFilter,
+    showHidden,
+    sourceFilter,
+    stateFilter,
+    typeFilter,
+  ]);
 
-  // Infinite scroll trigger when reaching bottom sentinel
   useEffect(() => {
     const node = loadMoreRef.current;
     if (!node || !hasMore) return;
@@ -162,7 +245,59 @@ export function PhotosView({
     return () => observer.disconnect();
   }, [hasMore, loadMore]);
 
-  // Group chronologically ordered items into date sections while keeping flat index for Lightbox
+  const toggleSelect = (mediaId: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(mediaId)) next.delete(mediaId);
+      else next.add(mediaId);
+      return next;
+    });
+  };
+
+  const handleBatchAddToAlbum = async () => {
+    if (!targetAlbumId || selectedIds.size === 0) return;
+    const res = await engineApi.addItemsToAlbum(targetAlbumId, Array.from(selectedIds));
+    const albTitle = manualAlbums.find((a) => a.id === targetAlbumId)?.title ?? "album";
+    setBatchMessage(`Added ${res.affected_count} item(s) to "${albTitle}" (no files duplicated).`);
+    setSelectedIds(new Set());
+    setSelectMode(false);
+    onLibraryChanged();
+  };
+
+  const handleBatchRemoveFromAlbum = async () => {
+    if (!activeAlbum || activeAlbum.album_type !== "manual" || selectedIds.size === 0) return;
+    await engineApi.removeItemsFromAlbum(activeAlbum.id, Array.from(selectedIds));
+    setBatchMessage(`Removed ${selectedIds.size} item(s) from "${activeAlbum.title}".`);
+    setSelectedIds(new Set());
+    setSelectMode(false);
+    onLibraryChanged();
+    void loadFirstPage();
+  };
+
+  const handleBatchFavorite = async (fav: boolean) => {
+    if (selectedIds.size === 0) return;
+    await engineApi.batchUpdateMedia({
+      media_ids: Array.from(selectedIds),
+      is_favorite: fav,
+    });
+    setSelectedIds(new Set());
+    setSelectMode(false);
+    onLibraryChanged();
+    void loadFirstPage();
+  };
+
+  const handleBatchHide = async (hidden: boolean) => {
+    if (selectedIds.size === 0) return;
+    await engineApi.batchUpdateMedia({
+      media_ids: Array.from(selectedIds),
+      is_hidden: hidden,
+    });
+    setSelectedIds(new Set());
+    setSelectMode(false);
+    onLibraryChanged();
+    void loadFirstPage();
+  };
+
   const groupedSections = useMemo(() => {
     const groups: Array<{
       dateKey: string;
@@ -190,20 +325,50 @@ export function PhotosView({
 
   const isSyncActive =
     sync.state === "running" || sync.state === "paused" || sync.state === "cancelling";
+  const hasAnyFilter = Boolean(
+    monthFilter ||
+      sourceFilter ||
+      typeFilter ||
+      stateFilter ||
+      cameraFilter ||
+      favoritesOnly ||
+      showHidden ||
+      debouncedSearch,
+  );
 
   return (
     <div className="gallery-layout">
       <div className="gallery-main">
+        {activeAlbum && (
+          <div className="album-context-banner">
+            <button type="button" className="btn btn-sm" onClick={onExitAlbum}>
+              <ArrowLeft size={14} aria-hidden="true" />
+              All Albums
+            </button>
+            <div>
+              <strong>{activeAlbum.title}</strong>{" "}
+              <span className="nav-pill">
+                {activeAlbum.album_type === "smart" ? "Smart Album" : "Manual Album"}
+              </span>
+              {activeAlbum.description && (
+                <span className="card-subtitle" style={{ marginLeft: 10 }}>
+                  {activeAlbum.description}
+                </span>
+              )}
+            </div>
+          </div>
+        )}
+
         <header className="gallery-toolbar">
           <div className="gallery-search-wrap">
             <Search size={16} className="gallery-search-icon" aria-hidden="true" />
             <input
               type="search"
               className="input gallery-search-input"
-              placeholder="Filter by filename (e.g. IMG_2025, beach)..."
+              placeholder="Search filename, caption, city/state (e.g. Terengganu)..."
               value={searchInput}
               onChange={(e) => setSearchInput(e.target.value)}
-              aria-label="Filter photos and videos by filename"
+              aria-label="Search library"
             />
             {searchInput && (
               <button
@@ -234,6 +399,38 @@ export function PhotosView({
             ))}
           </select>
 
+          {facets && facets.states.length > 0 && (
+            <select
+              className="select gallery-facet-select"
+              value={stateFilter}
+              onChange={(e) => setStateFilter(e.target.value)}
+              aria-label="Filter by location"
+            >
+              <option value="">All Locations</option>
+              {facets.states.map((st) => (
+                <option key={st.value} value={st.value}>
+                  {st.label} ({st.count})
+                </option>
+              ))}
+            </select>
+          )}
+
+          {facets && facets.cameras.length > 0 && (
+            <select
+              className="select gallery-facet-select"
+              value={cameraFilter}
+              onChange={(e) => setCameraFilter(e.target.value)}
+              aria-label="Filter by camera"
+            >
+              <option value="">All Cameras</option>
+              {facets.cameras.map((cam) => (
+                <option key={cam.value} value={cam.value}>
+                  {cam.label} ({cam.count})
+                </option>
+              ))}
+            </select>
+          )}
+
           <div className="filter-pills" role="group" aria-label="Filter by media type">
             {(
               [
@@ -255,14 +452,104 @@ export function PhotosView({
 
           <button
             type="button"
+            className={`btn btn-sm ${favoritesOnly ? "btn-primary" : ""}`}
+            onClick={() => setFavoritesOnly((prev) => !prev)}
+            title="Show favorite items only"
+          >
+            <Heart size={14} fill={favoritesOnly ? "currentColor" : "none"} aria-hidden="true" />
+            Favorites
+          </button>
+
+          <button
+            type="button"
+            className={`btn btn-sm ${selectMode ? "btn-primary" : ""}`}
+            onClick={() => {
+              setSelectMode((prev) => !prev);
+              setSelectedIds(new Set());
+              setBatchMessage(null);
+            }}
+            disabled={items.length === 0}
+          >
+            <CheckSquare size={14} aria-hidden="true" />
+            {selectMode ? "Done" : "Select"}
+          </button>
+
+          <button
+            type="button"
             className="btn btn-primary"
             onClick={() => onStartSync(sourceFilter || undefined)}
             disabled={isSyncActive || sources.length === 0}
           >
             <RefreshCw size={15} className={isSyncActive ? "spin" : ""} aria-hidden="true" />
-            {isSyncActive ? "Syncing..." : "Sync Now"}
+            {isSyncActive ? "Syncing..." : "Sync"}
           </button>
         </header>
+
+        {selectMode && (
+          <div className="selection-bar" role="region" aria-label="Selection actions">
+            <strong>{selectedIds.size} selected</strong>
+
+            {manualAlbums.length > 0 && (
+              <div className="selection-album-picker">
+                <select
+                  className="select"
+                  value={targetAlbumId}
+                  onChange={(e) => setTargetAlbumId(e.target.value)}
+                  aria-label="Target album"
+                >
+                  {manualAlbums.map((alb) => (
+                    <option key={alb.id} value={alb.id}>
+                      {alb.title}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  disabled={selectedIds.size === 0}
+                  onClick={() => void handleBatchAddToAlbum()}
+                >
+                  <FolderPlus size={14} aria-hidden="true" />
+                  Add to Album
+                </button>
+              </div>
+            )}
+
+            {activeAlbum && activeAlbum.album_type === "manual" && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={selectedIds.size === 0}
+                onClick={() => void handleBatchRemoveFromAlbum()}
+              >
+                <FolderMinus size={14} aria-hidden="true" />
+                Remove from Album
+              </button>
+            )}
+
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={selectedIds.size === 0}
+              onClick={() => void handleBatchFavorite(true)}
+            >
+              <Heart size={14} aria-hidden="true" />
+              Favorite
+            </button>
+
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={selectedIds.size === 0}
+              onClick={() => void handleBatchHide(!showHidden)}
+            >
+              <EyeOff size={14} aria-hidden="true" />
+              {showHidden ? "Unhide" : "Hide"}
+            </button>
+          </div>
+        )}
+
+        {batchMessage && <div className="banner banner-success">{batchMessage}</div>}
 
         <SyncBar
           sync={sync}
@@ -271,35 +558,32 @@ export function PhotosView({
           onCancel={onCancelSync}
         />
 
-        {(monthFilter || sourceFilter || typeFilter || debouncedSearch) && (
+        {(hasAnyFilter || (facets && facets.hidden_count > 0)) && (
           <div className="active-filters">
             <span className="active-filters-count">{total.toLocaleString()} item(s)</span>
             {monthFilter && (
-              <button
-                type="button"
-                className="chip"
-                onClick={() => setMonthFilter("")}
-              >
+              <button type="button" className="chip" onClick={() => setMonthFilter("")}>
                 Date: {formatMonthLabel(monthFilter)} <X size={13} />
               </button>
             )}
-            {sourceFilter && (
-              <button
-                type="button"
-                className="chip"
-                onClick={() => setSourceFilter("")}
-              >
-                Source: {sources.find((s) => s.id === sourceFilter)?.name ?? "Selected"}{" "}
-                <X size={13} />
+            {stateFilter && (
+              <button type="button" className="chip" onClick={() => setStateFilter("")}>
+                <MapPin size={12} /> {stateFilter} <X size={13} />
               </button>
             )}
-            {typeFilter && (
+            {cameraFilter && (
+              <button type="button" className="chip" onClick={() => setCameraFilter("")}>
+                Camera: {cameraFilter} <X size={13} />
+              </button>
+            )}
+            {facets && facets.hidden_count > 0 && (
               <button
                 type="button"
-                className="chip"
-                onClick={() => setTypeFilter("")}
+                className={`chip ${showHidden ? "chip-active" : ""}`}
+                onClick={() => setShowHidden((prev) => !prev)}
               >
-                Type: {typeFilter} <X size={13} />
+                <EyeOff size={12} />
+                {showHidden ? "Viewing Hidden" : `Hidden (${facets.hidden_count})`}
               </button>
             )}
           </div>
@@ -333,16 +617,16 @@ export function PhotosView({
           <div className="card empty-state">
             <Sparkles size={34} aria-hidden="true" />
             <h2 className="card-title" style={{ margin: 0 }}>
-              {debouncedSearch || monthFilter || sourceFilter || typeFilter
+              {hasAnyFilter || activeAlbum
                 ? "No matching photos or videos"
                 : "Ready to Sync Your Sources"}
             </h2>
             <p className="card-subtitle" style={{ maxWidth: 460 }}>
-              {debouncedSearch || monthFilter || sourceFilter || typeFilter
-                ? "Try clearing one of your filters above."
-                : `You have ${sources.length} registered source(s). Click Sync Now to index photos and videos into your unified timeline.`}
+              {hasAnyFilter || activeAlbum
+                ? "Try adjusting your filters or adding items to this album."
+                : `You have ${sources.length} registered source(s). Click Sync to index photos and videos into your unified timeline.`}
             </p>
-            {!(debouncedSearch || monthFilter || sourceFilter || typeFilter) && (
+            {!hasAnyFilter && !activeAlbum && (
               <button
                 type="button"
                 className="btn btn-primary"
@@ -366,12 +650,19 @@ export function PhotosView({
                   {section.entries.map(({ item, flatIndex }) => {
                     const isOffline =
                       item.availability === "offline" || item.source_status === "offline";
+                    const isSelected = selectedIds.has(item.id);
                     return (
                       <button
                         key={item.id}
                         type="button"
-                        className="photo-tile"
-                        onClick={() => setLightboxIndex(flatIndex)}
+                        className={`photo-tile ${isSelected ? "selected" : ""}`}
+                        onClick={() => {
+                          if (selectMode) {
+                            toggleSelect(item.id);
+                          } else {
+                            setLightboxIndex(flatIndex);
+                          }
+                        }}
                         style={
                           item.thumbhash
                             ? {
@@ -401,6 +692,18 @@ export function PhotosView({
                           </div>
                         )}
 
+                        {selectMode && (
+                          <span className={`tile-select-check ${isSelected ? "checked" : ""}`}>
+                            {isSelected && <Check size={13} strokeWidth={3} />}
+                          </span>
+                        )}
+
+                        {item.is_favorite && (
+                          <span className="tile-fav-badge" title="Favorite">
+                            <Heart size={12} fill="currentColor" aria-hidden="true" />
+                          </span>
+                        )}
+
                         {item.media_type === "video" && (
                           <span className="tile-video-badge">
                             <Play size={11} fill="currentColor" aria-hidden="true" />
@@ -408,7 +711,7 @@ export function PhotosView({
                           </span>
                         )}
 
-                        {item.live_photo_group_id && item.media_type === "photo" && (
+                        {item.live_photo_group_id && item.media_type === "photo" && !selectMode && (
                           <span className="tile-live-badge">LIVE</span>
                         )}
 
@@ -418,7 +721,9 @@ export function PhotosView({
                           </span>
                         )}
 
-                        <span className="tile-source-tag">{item.source_name}</span>
+                        <span className="tile-source-tag">
+                          {item.geo_state ? `${item.geo_state} • ${item.source_name}` : item.source_name}
+                        </span>
                       </button>
                     );
                   })}
@@ -448,7 +753,7 @@ export function PhotosView({
         )}
       </div>
 
-      {buckets.length > 0 && (
+      {buckets.length > 0 && !activeAlbum && (
         <aside className="timeline-rail" aria-label="Jump to month">
           <div className="timeline-rail-title">Timeline</div>
           <button
@@ -477,8 +782,14 @@ export function PhotosView({
         <LightboxModal
           items={items}
           index={lightboxIndex}
+          albums={albums}
+          safeDeleteMode={safeDeleteMode}
           onClose={() => setLightboxIndex(null)}
           onNavigate={(nextIdx) => setLightboxIndex(nextIdx)}
+          onMediaChanged={() => {
+            onLibraryChanged();
+            void loadFirstPage();
+          }}
         />
       )}
     </div>

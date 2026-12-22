@@ -4,6 +4,8 @@ export type SourceType = "managed" | "external";
 export type SourceStatus = "online" | "offline" | "scanning";
 export type MediaType = "photo" | "video";
 export type MediaAvailability = "available" | "offline" | "missing" | "trashed";
+export type AlbumType = "manual" | "smart";
+export type DuplicateMatchType = "exact" | "near";
 export type SyncRunState =
   | "idle"
   | "running"
@@ -107,10 +109,14 @@ export interface MediaItem {
   duration_ms: number | null;
   captured_at_utc: string | null;
   date_source: string;
+  geo_country: string | null;
+  geo_state: string | null;
+  geo_city: string | null;
   thumbhash: string | null;
   has_thumb_sm: boolean;
   has_thumb_md: boolean;
   is_favorite: boolean;
+  is_hidden: boolean;
   availability: MediaAvailability;
   live_photo_group_id: string | null;
 }
@@ -128,14 +134,26 @@ export interface TimelineBucket {
   count: number;
 }
 
+export interface FacetCount {
+  value: string;
+  label: string;
+  count: number;
+}
+
+export interface LibraryFacets {
+  states: FacetCount[];
+  countries: FacetCount[];
+  cameras: FacetCount[];
+  favorites_count: number;
+  hidden_count: number;
+  open_duplicates_count: number;
+}
+
 export interface MediaDetail extends MediaItem {
   captured_tz_offset: string | null;
   orientation: number;
   gps_lat: number | null;
   gps_lon: number | null;
-  geo_country: string | null;
-  geo_state: string | null;
-  geo_city: string | null;
   geo_locality: string | null;
   user_caption: string | null;
   blur_score: number | null;
@@ -151,6 +169,82 @@ export interface MediaDetail extends MediaItem {
   fps: number | null;
   thumb_state: string;
   last_error: string | null;
+  album_ids: string[];
+}
+
+export interface MediaPatch {
+  is_favorite?: boolean;
+  is_hidden?: boolean;
+  user_caption?: string | null;
+  captured_at_utc?: string | null;
+  geo_country?: string | null;
+  geo_state?: string | null;
+  geo_city?: string | null;
+  geo_locality?: string | null;
+}
+
+export interface SmartAlbumFilter {
+  favorites_only?: boolean;
+  source_id?: string;
+  media_type?: MediaType;
+  geo_state?: string;
+  geo_country?: string;
+  year?: string;
+  camera?: string;
+}
+
+export interface Album {
+  id: string;
+  title: string;
+  description: string | null;
+  album_type: AlbumType;
+  smart_filter: SmartAlbumFilter | null;
+  cover_media_id: string | null;
+  item_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DuplicateMember {
+  media: MediaItem;
+  similarity_score: number;
+  is_recommended_keep: boolean;
+  blur_score: number | null;
+}
+
+export interface DuplicateGroup {
+  id: string;
+  match_type: DuplicateMatchType;
+  status: "open" | "dismissed" | "resolved";
+  created_at: string;
+  updated_at: string;
+  items: DuplicateMember[];
+}
+
+export interface DuplicateScanResult {
+  exact_groups: number;
+  near_groups: number;
+  total_open_groups: number;
+  dismissed_preserved: number;
+  phashes_backfilled: number;
+}
+
+export interface ImportPreview {
+  import_dir: string;
+  total_found: number;
+  new_count: number;
+  duplicate_skipped_count: number;
+  total_new_bytes: number;
+  sample_new_files: string[];
+}
+
+export interface ImportExecuteResult {
+  target_source_id: string;
+  target_source_name: string;
+  copied_count: number;
+  skipped_duplicates: number;
+  failed_count: number;
+  errors: string[];
 }
 
 export interface EngineEvent {

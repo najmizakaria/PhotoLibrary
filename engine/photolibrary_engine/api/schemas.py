@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -125,10 +125,14 @@ class MediaItemResponse(BaseModel):
     duration_ms: int | None
     captured_at_utc: str | None
     date_source: str
+    geo_country: str | None = None
+    geo_state: str | None = None
+    geo_city: str | None = None
     thumbhash: str | None
     has_thumb_sm: bool
     has_thumb_md: bool
     is_favorite: bool
+    is_hidden: bool = False
     availability: Literal["available", "offline", "missing", "trashed"]
     live_photo_group_id: str | None
 
@@ -146,14 +150,26 @@ class TimelineBucketResponse(BaseModel):
     count: int
 
 
+class FacetCountResponse(BaseModel):
+    value: str
+    label: str
+    count: int
+
+
+class LibraryFacetsResponse(BaseModel):
+    states: list[FacetCountResponse]
+    countries: list[FacetCountResponse]
+    cameras: list[FacetCountResponse]
+    favorites_count: int
+    hidden_count: int
+    open_duplicates_count: int
+
+
 class MediaDetailResponse(MediaItemResponse):
     captured_tz_offset: str | None
     orientation: int
     gps_lat: float | None
     gps_lon: float | None
-    geo_country: str | None
-    geo_state: str | None
-    geo_city: str | None
     geo_locality: str | None
     user_caption: str | None
     blur_score: float | None
@@ -169,6 +185,138 @@ class MediaDetailResponse(MediaItemResponse):
     fps: float | None
     thumb_state: str
     last_error: str | None
+    album_ids: list[str] = Field(default_factory=list)
+
+
+class MediaPatchRequest(BaseModel):
+    is_favorite: bool | None = None
+    is_hidden: bool | None = None
+    user_caption: str | None = None
+    captured_at_utc: str | None = None
+    geo_country: str | None = None
+    geo_state: str | None = None
+    geo_city: str | None = None
+    geo_locality: str | None = None
+
+
+class MediaBatchRequest(BaseModel):
+    media_ids: list[str] = Field(min_length=1)
+    is_favorite: bool | None = None
+    is_hidden: bool | None = None
+
+
+class MediaBatchResponse(BaseModel):
+    updated_count: int
+
+
+class DeleteOriginalRequest(BaseModel):
+    confirm: bool = Field(description="Must be explicitly true to move an original file to trash.")
+
+
+class DeleteOriginalResponse(BaseModel):
+    media_id: str
+    mode: Literal["recycle_bin", "quarantine"]
+    original_path: str
+    quarantine_path: str | None = None
+
+
+# --- Virtual Albums ---
+
+
+class AlbumCreateRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=140)
+    description: str | None = None
+    album_type: Literal["manual", "smart"] = "manual"
+    smart_filter: dict[str, Any] | None = None
+
+
+class AlbumPatchRequest(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=140)
+    description: str | None = None
+    cover_media_id: str | None = None
+    smart_filter: dict[str, Any] | None = None
+
+
+class AlbumResponse(BaseModel):
+    id: str
+    title: str
+    description: str | None
+    album_type: Literal["manual", "smart"]
+    smart_filter: dict[str, Any] | None
+    cover_media_id: str | None
+    item_count: int
+    created_at: str
+    updated_at: str
+
+
+class AlbumItemsRequest(BaseModel):
+    media_ids: list[str] = Field(min_length=1)
+
+
+class AlbumItemsMutationResponse(BaseModel):
+    affected_count: int
+
+
+# --- Duplicate Review ---
+
+
+class DuplicateScanRequest(BaseModel):
+    max_hamming: int = Field(default=8, ge=0, le=20)
+
+
+class DuplicateScanResponse(BaseModel):
+    exact_groups: int
+    near_groups: int
+    total_open_groups: int
+    dismissed_preserved: int
+    phashes_backfilled: int
+
+
+class DuplicateMemberResponse(BaseModel):
+    media: MediaItemResponse
+    similarity_score: float
+    is_recommended_keep: bool
+    blur_score: float | None
+
+
+class DuplicateGroupResponse(BaseModel):
+    id: str
+    match_type: Literal["exact", "near"]
+    status: Literal["open", "dismissed", "resolved"]
+    created_at: str
+    updated_at: str
+    items: list[DuplicateMemberResponse]
+
+
+# --- Optional Non-Destructive Copy-In Importer ---
+
+
+class ImportPreviewRequest(BaseModel):
+    import_dir: str = Field(min_length=1)
+
+
+class ImportPreviewResponse(BaseModel):
+    import_dir: str
+    total_found: int
+    new_count: int
+    duplicate_skipped_count: int
+    total_new_bytes: int
+    sample_new_files: list[str]
+
+
+class ImportExecuteRequest(BaseModel):
+    import_dir: str = Field(min_length=1)
+    target_source_id: str = Field(min_length=1)
+    auto_sync: bool = True
+
+
+class ImportExecuteResponse(BaseModel):
+    target_source_id: str
+    target_source_name: str
+    copied_count: int
+    skipped_duplicates: int
+    failed_count: int
+    errors: list[str]
 
 
 class ShutdownResponse(BaseModel):

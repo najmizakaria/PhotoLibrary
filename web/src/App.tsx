@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
 import {
+  Copy,
   Folders,
   Image as ImageIcon,
+  Images,
   LayoutDashboard,
   Moon,
   Power,
@@ -13,18 +15,24 @@ import {
 } from "lucide-react";
 import { engineApi } from "./api/client";
 import type {
+  Album,
+  AlbumType,
   EngineStatus,
+  LibraryFacets,
   MediaSource,
+  SmartAlbumFilter,
   SourceType,
   SyncStatus,
   UserSettings,
 } from "./api/types";
+import { AlbumsView } from "./components/AlbumsView";
+import { DuplicatesView } from "./components/DuplicatesView";
 import { OverviewView } from "./components/OverviewView";
 import { PhotosView } from "./components/PhotosView";
 import { SettingsView } from "./components/SettingsView";
 import { SourcesView } from "./components/SourcesView";
 
-type TabId = "photos" | "sources" | "overview" | "settings";
+type TabId = "photos" | "albums" | "duplicates" | "sources" | "overview" | "settings";
 
 const EMPTY_SYNC: SyncStatus = {
   state: "idle",
@@ -61,6 +69,9 @@ export function App() {
   const [theme, setTheme] = useState<"light" | "dark">(getInitialTheme);
   const [status, setStatus] = useState<EngineStatus | null>(null);
   const [sources, setSources] = useState<MediaSource[]>([]);
+  const [albums, setAlbums] = useState<Album[]>([]);
+  const [facets, setFacets] = useState<LibraryFacets | null>(null);
+  const [activeAlbum, setActiveAlbum] = useState<Album | null>(null);
   const [sync, setSync] = useState<SyncStatus>(EMPTY_SYNC);
   const [refreshSignal, setRefreshSignal] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -81,13 +92,17 @@ export function App() {
   const loadAll = useCallback(async () => {
     setBusy(true);
     try {
-      const [nextStatus, nextSources] = await Promise.all([
+      const [nextStatus, nextSources, nextAlbums, nextFacets] = await Promise.all([
         engineApi.getStatus(),
         engineApi.listSources(),
+        engineApi.listAlbums(),
+        engineApi.getFacets(),
       ]);
       setStatus(nextStatus);
       setSync(nextStatus.sync);
       setSources(nextSources);
+      setAlbums(nextAlbums);
+      setFacets(nextFacets);
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -123,6 +138,9 @@ export function App() {
   const handleTabChange = (next: TabId) => {
     setTab(next);
     setFeedback(null);
+    if (next !== "photos") {
+      setActiveAlbum(null);
+    }
   };
 
   const handleStartSync = async (sourceId?: string) => {
@@ -140,20 +158,9 @@ export function App() {
     }
   };
 
-  const handlePauseSync = async () => {
-    const next = await engineApi.pauseSync();
-    setSync(next);
-  };
-
-  const handleResumeSync = async () => {
-    const next = await engineApi.resumeSync();
-    setSync(next);
-  };
-
-  const handleCancelSync = async () => {
-    const next = await engineApi.cancelSync();
-    setSync(next);
-  };
+  const handlePauseSync = async () => setSync(await engineApi.pauseSync());
+  const handleResumeSync = async () => setSync(await engineApi.resumeSync());
+  const handleCancelSync = async () => setSync(await engineApi.cancelSync());
 
   const handleRegisterSource = async (input: {
     name: string;
@@ -190,6 +197,51 @@ export function App() {
       setFeedback({
         kind: "success",
         text: `Unregistered "${source.name}". Original files on disk were untouched.`,
+      });
+    } catch (err) {
+      setFeedback({
+        kind: "error",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCreateAlbum = async (input: {
+    title: string;
+    description?: string | null;
+    album_type: AlbumType;
+    smart_filter?: SmartAlbumFilter | null;
+  }): Promise<boolean> => {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      await engineApi.createAlbum(input);
+      await loadAll();
+      setFeedback({ kind: "success", text: `Created virtual album "${input.title}".` });
+      return true;
+    } catch (err) {
+      setFeedback({
+        kind: "error",
+        text: err instanceof Error ? err.message : String(err),
+      });
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteAlbum = async (album: Album) => {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      await engineApi.deleteAlbum(album.id);
+      if (activeAlbum?.id === album.id) setActiveAlbum(null);
+      await loadAll();
+      setFeedback({
+        kind: "success",
+        text: `Deleted virtual album "${album.title}". Original photos were untouched.`,
       });
     } catch (err) {
       setFeedback({
@@ -259,13 +311,38 @@ export function App() {
           <button
             type="button"
             className="nav-button"
-            aria-current={tab === "photos" ? "page" : undefined}
-            onClick={() => handleTabChange("photos")}
+            aria-current={tab === "photos" && !activeAlbum ? "page" : undefined}
+            onClick={() => {
+              setActiveAlbum(null);
+              handleTabChange("photos");
+            }}
           >
             <ImageIcon size={18} aria-hidden="true" />
             Photos
             {status && (
               <span className="nav-pill">{status.catalog.media_count.toLocaleString()}</span>
+            )}
+          </button>
+          <button
+            type="button"
+            className="nav-button"
+            aria-current={tab === "albums" || Boolean(activeAlbum) ? "page" : undefined}
+            onClick={() => handleTabChange("albums")}
+          >
+            <Images size={18} aria-hidden="true" />
+            Albums
+            <span className="nav-pill">{albums.length}</span>
+          </button>
+          <button
+            type="button"
+            className="nav-button"
+            aria-current={tab === "duplicates" ? "page" : undefined}
+            onClick={() => handleTabChange("duplicates")}
+          >
+            <Copy size={18} aria-hidden="true" />
+            Duplicates
+            {facets && facets.open_duplicates_count > 0 && (
+              <span className="nav-pill">{facets.open_duplicates_count}</span>
             )}
           </button>
           <button
@@ -372,6 +449,10 @@ export function App() {
             {tab === "photos" && (
               <PhotosView
                 sources={sources}
+                albums={albums}
+                facets={facets}
+                activeAlbum={activeAlbum}
+                safeDeleteMode={status.settings.safe_delete_mode}
                 sync={sync}
                 refreshSignal={refreshSignal}
                 onStartSync={(srcId) => void handleStartSync(srcId)}
@@ -379,6 +460,35 @@ export function App() {
                 onResumeSync={() => void handleResumeSync()}
                 onCancelSync={() => void handleCancelSync()}
                 onGoToSources={() => handleTabChange("sources")}
+                onExitAlbum={() => {
+                  setActiveAlbum(null);
+                  setTab("albums");
+                }}
+                onLibraryChanged={() => void loadAll()}
+              />
+            )}
+            {tab === "albums" && (
+              <AlbumsView
+                albums={albums}
+                sources={sources}
+                facets={facets}
+                busy={busy}
+                feedback={feedback}
+                onCreateAlbum={handleCreateAlbum}
+                onDeleteAlbum={handleDeleteAlbum}
+                onOpenAlbum={(album) => {
+                  setActiveAlbum(album);
+                  setTab("photos");
+                }}
+              />
+            )}
+            {tab === "duplicates" && (
+              <DuplicatesView
+                safeDeleteMode={status.settings.safe_delete_mode}
+                onLibraryChanged={() => {
+                  void loadAll();
+                  setRefreshSignal((prev) => prev + 1);
+                }}
               />
             )}
             {tab === "sources" && (

@@ -1,15 +1,17 @@
-"""SQLite catalog queries for sources, unified chronological gallery, EXIF details, and audit."""
+"""SQLite catalog queries for sources, gallery, albums, facets, metadata fixes, & duplicates."""
 
 from __future__ import annotations
 
 import json
 import re
+import sqlite3
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from ..media.geocoder import format_geo_text
 from .connection import DatabaseManager
 from .migrations import get_schema_version
 
@@ -67,10 +69,14 @@ class MediaGridItem:
     duration_ms: int | None
     captured_at_utc: str | None
     date_source: str
+    geo_country: str | None
+    geo_state: str | None
+    geo_city: str | None
     thumbhash: str | None
     has_thumb_sm: bool
     has_thumb_md: bool
     is_favorite: bool
+    is_hidden: bool
     availability: str
     live_photo_group_id: str | None
 
@@ -82,9 +88,6 @@ class MediaDetailRecord:
     orientation: int
     gps_lat: float | None
     gps_lon: float | None
-    geo_country: str | None
-    geo_state: str | None
-    geo_city: str | None
     geo_locality: str | None
     user_caption: str | None
     blur_score: float | None
@@ -100,6 +103,7 @@ class MediaDetailRecord:
     fps: float | None
     thumb_state: str
     last_error: str | None
+    album_ids: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -120,6 +124,123 @@ class MediaFileRef:
 class TimelineBucket:
     year_month: str
     count: int
+
+
+@dataclass(frozen=True)
+class AlbumRecord:
+    id: str
+    title: str
+    description: str | None
+    album_type: str
+    smart_filter: dict[str, Any] | None
+    cover_media_id: str | None
+    item_count: int
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class FacetCount:
+    value: str
+    label: str
+    count: int
+
+
+@dataclass(frozen=True)
+class LibraryFacets:
+    states: list[FacetCount]
+    countries: list[FacetCount]
+    cameras: list[FacetCount]
+    favorites_count: int
+    hidden_count: int
+    open_duplicates_count: int
+
+
+@dataclass(frozen=True)
+class DuplicateMemberRecord:
+    media: MediaGridItem
+    similarity_score: float
+    is_recommended_keep: bool
+    blur_score: float | None
+
+
+@dataclass(frozen=True)
+class DuplicateGroupRecord:
+    id: str
+    match_type: str
+    status: str
+    created_at: str
+    updated_at: str
+    items: list[DuplicateMemberRecord]
+
+
+def _row_to_grid_item(row: sqlite3.Row) -> MediaGridItem:
+    return MediaGridItem(
+        id=str(row["id"]),
+        source_id=str(row["source_id"]),
+        source_name=str(row["source_name"]),
+        source_status=str(row["source_status"]),
+        relative_path=str(row["relative_path"]),
+        file_name=str(row["file_name"]),
+        extension=str(row["extension"]),
+        media_type=str(row["media_type"]),
+        size_bytes=int(row["size_bytes"]),
+        width=int(row["width"]) if row["width"] is not None else None,
+        height=int(row["height"]) if row["height"] is not None else None,
+        duration_ms=int(row["duration_ms"]) if row["duration_ms"] is not None else None,
+        captured_at_utc=str(row["captured_at_utc"]) if row["captured_at_utc"] else None,
+        date_source=str(row["date_source"]),
+        geo_country=str(row["geo_country"]) if row["geo_country"] else None,
+        geo_state=str(row["geo_state"]) if row["geo_state"] else None,
+        geo_city=str(row["geo_city"]) if row["geo_city"] else None,
+        thumbhash=str(row["thumbhash"]) if row["thumbhash"] else None,
+        has_thumb_sm=bool(row["has_thumb_sm"]),
+        has_thumb_md=bool(row["has_thumb_md"]),
+        is_favorite=bool(row["is_favorite"]),
+        is_hidden=bool(row["is_hidden"]),
+        availability=str(row["availability"]),
+        live_photo_group_id=(
+            str(row["live_photo_group_id"]) if row["live_photo_group_id"] else None
+        ),
+    )
+
+
+def _apply_smart_filter_clauses(
+    smart_filter: dict[str, Any],
+    where_clauses: list[str],
+    joins: list[str],
+    params: list[object],
+) -> None:
+    """Translate a saved smart-album JSON filter into safe parameterized SQL."""
+    if smart_filter.get("favorites_only"):
+        where_clauses.append("m.is_favorite = 1")
+    if smart_filter.get("source_id"):
+        where_clauses.append("m.source_id = ?")
+        params.append(str(smart_filter["source_id"]))
+    media_type = smart_filter.get("media_type")
+    if media_type in ("photo", "video"):
+        where_clauses.append("m.media_type = ?")
+        params.append(media_type)
+    if smart_filter.get("geo_country"):
+        where_clauses.append("LOWER(COALESCE(m.geo_country, '')) = LOWER(?)")
+        params.append(str(smart_filter["geo_country"]))
+    if smart_filter.get("geo_state"):
+        where_clauses.append("LOWER(COALESCE(m.geo_state, '')) = LOWER(?)")
+        params.append(str(smart_filter["geo_state"]))
+    if smart_filter.get("geo_city"):
+        where_clauses.append("LOWER(COALESCE(m.geo_city, '')) = LOWER(?)")
+        params.append(str(smart_filter["geo_city"]))
+    if smart_filter.get("year"):
+        where_clauses.append("substr(m.captured_at_utc, 1, 4) = ?")
+        params.append(str(smart_filter["year"]))
+    if smart_filter.get("camera"):
+        if "LEFT JOIN media_exif e ON e.media_id = m.id" not in joins:
+            joins.append("LEFT JOIN media_exif e ON e.media_id = m.id")
+        where_clauses.append(
+            "LOWER(TRIM(COALESCE(e.camera_make, '') || ' ' "
+            "|| COALESCE(e.camera_model, ''))) = LOWER(?)"
+        )
+        params.append(str(smart_filter["camera"]).strip())
 
 
 class CatalogRepository:
@@ -254,10 +375,18 @@ class CatalogRepository:
         media_type: str | None = None,
         year_month: str | None = None,
         search: str | None = None,
+        favorites_only: bool = False,
+        show_hidden: bool = False,
+        album_id: str | None = None,
+        geo_country: str | None = None,
+        geo_state: str | None = None,
+        geo_city: str | None = None,
+        camera: str | None = None,
         include_missing: bool = False,
     ) -> tuple[list[MediaGridItem], int]:
         """Return a page of unified chronological media across all sources plus total count."""
-        where_clauses = ["m.is_hidden = 0"]
+        where_clauses: list[str] = ["m.is_hidden = 1" if show_hidden else "m.is_hidden = 0"]
+        joins: list[str] = []
         params: list[object] = []
 
         if include_missing:
@@ -265,35 +394,67 @@ class CatalogRepository:
         else:
             where_clauses.append("m.availability IN ('available', 'offline')")
 
+        if favorites_only:
+            where_clauses.append("m.is_favorite = 1")
         if source_id:
             where_clauses.append("m.source_id = ?")
             params.append(source_id)
-
         if media_type in ("photo", "video"):
             where_clauses.append("m.media_type = ?")
             params.append(media_type)
-
         if year_month and re.match(r"^\d{4}-\d{2}$", year_month):
             where_clauses.append("substr(m.captured_at_utc, 1, 7) = ?")
             params.append(year_month)
-
-        fts_join = ""
-        if search and search.strip():
-            fts_query = _sanitize_fts_query(search)
-            if fts_query:
-                fts_join = "JOIN media_fts f ON f.media_id = m.id"
-                where_clauses.append("media_fts MATCH ?")
-                params.append(fts_query)
-
-        where_sql = " AND ".join(where_clauses)
+        if geo_country:
+            where_clauses.append("LOWER(COALESCE(m.geo_country, '')) = LOWER(?)")
+            params.append(geo_country)
+        if geo_state:
+            where_clauses.append("LOWER(COALESCE(m.geo_state, '')) = LOWER(?)")
+            params.append(geo_state)
+        if geo_city:
+            where_clauses.append("LOWER(COALESCE(m.geo_city, '')) = LOWER(?)")
+            params.append(geo_city)
+        if camera:
+            joins.append("LEFT JOIN media_exif e ON e.media_id = m.id")
+            where_clauses.append(
+                "LOWER(TRIM(COALESCE(e.camera_make, '') || ' ' "
+                "|| COALESCE(e.camera_model, ''))) = LOWER(?)"
+            )
+            params.append(camera.strip())
 
         with self._db.connection() as conn:
+            if album_id:
+                alb_row = conn.execute(
+                    "SELECT album_type, smart_filter_json FROM albums WHERE id = ?;",
+                    (album_id,),
+                ).fetchone()
+                if alb_row is None:
+                    return [], 0
+                if str(alb_row["album_type"]) == "smart":
+                    raw_filter = alb_row["smart_filter_json"]
+                    smart = json.loads(str(raw_filter)) if raw_filter else {}
+                    _apply_smart_filter_clauses(smart, where_clauses, joins, params)
+                else:
+                    joins.append("JOIN album_items ai ON ai.media_id = m.id")
+                    where_clauses.append("ai.album_id = ?")
+                    params.append(album_id)
+
+            if search and search.strip():
+                fts_query = _sanitize_fts_query(search)
+                if fts_query:
+                    joins.append("JOIN media_fts f ON f.media_id = m.id")
+                    where_clauses.append("media_fts MATCH ?")
+                    params.append(fts_query)
+
+            join_sql = "\n".join(joins)
+            where_sql = " AND ".join(where_clauses)
+
             total = int(
                 conn.execute(
                     f"""
                     SELECT COUNT(*)
                     FROM media_items m
-                    {fts_join}
+                    {join_sql}
                     WHERE {where_sql};
                     """,
                     params,
@@ -304,13 +465,14 @@ class CatalogRepository:
                 SELECT m.id, m.source_id, s.name AS source_name, s.status AS source_status,
                        m.relative_path, m.file_name, m.extension, m.media_type,
                        m.size_bytes, m.width, m.height, m.duration_ms,
-                       m.captured_at_utc, m.date_source, m.thumbhash,
+                       m.captured_at_utc, m.date_source,
+                       m.geo_country, m.geo_state, m.geo_city, m.thumbhash,
                        (m.thumb_sm_relpath IS NOT NULL) AS has_thumb_sm,
                        (m.thumb_md_relpath IS NOT NULL) AS has_thumb_md,
-                       m.is_favorite, m.availability, m.live_photo_group_id
+                       m.is_favorite, m.is_hidden, m.availability, m.live_photo_group_id
                 FROM media_items m
                 JOIN sources s ON s.id = m.source_id
-                {fts_join}
+                {join_sql}
                 WHERE {where_sql}
                 ORDER BY m.captured_at_utc DESC, m.id DESC
                 LIMIT ? OFFSET ?;
@@ -318,40 +480,15 @@ class CatalogRepository:
                 [*params, limit, offset],
             ).fetchall()
 
-        items = [
-            MediaGridItem(
-                id=str(row["id"]),
-                source_id=str(row["source_id"]),
-                source_name=str(row["source_name"]),
-                source_status=str(row["source_status"]),
-                relative_path=str(row["relative_path"]),
-                file_name=str(row["file_name"]),
-                extension=str(row["extension"]),
-                media_type=str(row["media_type"]),
-                size_bytes=int(row["size_bytes"]),
-                width=int(row["width"]) if row["width"] is not None else None,
-                height=int(row["height"]) if row["height"] is not None else None,
-                duration_ms=int(row["duration_ms"]) if row["duration_ms"] is not None else None,
-                captured_at_utc=str(row["captured_at_utc"]) if row["captured_at_utc"] else None,
-                date_source=str(row["date_source"]),
-                thumbhash=str(row["thumbhash"]) if row["thumbhash"] else None,
-                has_thumb_sm=bool(row["has_thumb_sm"]),
-                has_thumb_md=bool(row["has_thumb_md"]),
-                is_favorite=bool(row["is_favorite"]),
-                availability=str(row["availability"]),
-                live_photo_group_id=(
-                    str(row["live_photo_group_id"]) if row["live_photo_group_id"] else None
-                ),
-            )
-            for row in rows
-        ]
-        return items, total
+        return [_row_to_grid_item(row) for row in rows], total
 
     def list_media_buckets(
         self,
         *,
         source_id: str | None = None,
         media_type: str | None = None,
+        favorites_only: bool = False,
+        geo_state: str | None = None,
     ) -> list[TimelineBucket]:
         """Return YYYY-MM item counts for fast timeline scrubbing."""
         where_clauses = [
@@ -366,6 +503,11 @@ class CatalogRepository:
         if media_type in ("photo", "video"):
             where_clauses.append("media_type = ?")
             params.append(media_type)
+        if favorites_only:
+            where_clauses.append("is_favorite = 1")
+        if geo_state:
+            where_clauses.append("LOWER(COALESCE(geo_state, '')) = LOWER(?)")
+            params.append(geo_state)
 
         where_sql = " AND ".join(where_clauses)
         with self._db.connection() as conn:
@@ -381,6 +523,105 @@ class CatalogRepository:
             ).fetchall()
         return [TimelineBucket(year_month=str(r["year_month"]), count=int(r["cnt"])) for r in rows]
 
+    def get_facets(self) -> LibraryFacets:
+        """Return dynamic filter facets (offline locations, cameras, favorites, hidden, dupes)."""
+        with self._db.connection() as conn:
+            state_rows = conn.execute(
+                """
+                SELECT geo_state, geo_country, COUNT(*) AS cnt
+                FROM media_items
+                WHERE availability IN ('available', 'offline')
+                  AND is_hidden = 0
+                  AND geo_state IS NOT NULL
+                GROUP BY geo_state, geo_country
+                ORDER BY cnt DESC, geo_state ASC
+                LIMIT 50;
+                """
+            ).fetchall()
+            country_rows = conn.execute(
+                """
+                SELECT geo_country, COUNT(*) AS cnt
+                FROM media_items
+                WHERE availability IN ('available', 'offline')
+                  AND is_hidden = 0
+                  AND geo_country IS NOT NULL
+                GROUP BY geo_country
+                ORDER BY cnt DESC, geo_country ASC
+                LIMIT 50;
+                """
+            ).fetchall()
+            camera_rows = conn.execute(
+                """
+                SELECT TRIM(COALESCE(e.camera_make, '') || ' ' || COALESCE(e.camera_model, ''))
+                       AS cam_label,
+                       COUNT(*) AS cnt
+                FROM media_exif e
+                JOIN media_items m ON m.id = e.media_id
+                WHERE m.availability IN ('available', 'offline')
+                  AND m.is_hidden = 0
+                  AND TRIM(COALESCE(e.camera_make, '') || ' ' || COALESCE(e.camera_model, '')) != ''
+                GROUP BY cam_label
+                ORDER BY cnt DESC, cam_label ASC
+                LIMIT 30;
+                """
+            ).fetchall()
+            fav_count = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) FROM media_items
+                    WHERE availability IN ('available', 'offline')
+                      AND is_hidden = 0 AND is_favorite = 1;
+                    """
+                ).fetchone()[0]
+            )
+            hidden_count = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) FROM media_items
+                    WHERE availability IN ('available', 'offline') AND is_hidden = 1;
+                    """
+                ).fetchone()[0]
+            )
+            open_dupes = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM duplicate_groups WHERE status = 'open';"
+                ).fetchone()[0]
+            )
+
+        return LibraryFacets(
+            states=[
+                FacetCount(
+                    value=str(r["geo_state"]),
+                    label=(
+                        f"{r['geo_state']}, {r['geo_country']}"
+                        if r["geo_country"]
+                        else str(r["geo_state"])
+                    ),
+                    count=int(r["cnt"]),
+                )
+                for r in state_rows
+            ],
+            countries=[
+                FacetCount(
+                    value=str(r["geo_country"]),
+                    label=str(r["geo_country"]),
+                    count=int(r["cnt"]),
+                )
+                for r in country_rows
+            ],
+            cameras=[
+                FacetCount(
+                    value=str(r["cam_label"]),
+                    label=str(r["cam_label"]),
+                    count=int(r["cnt"]),
+                )
+                for r in camera_rows
+            ],
+            favorites_count=fav_count,
+            hidden_count=hidden_count,
+            open_duplicates_count=open_dupes,
+        )
+
     def get_media_detail(self, media_id: str) -> MediaDetailRecord | None:
         with self._db.connection() as conn:
             row = conn.execute(
@@ -393,7 +634,7 @@ class CatalogRepository:
                        m.geo_locality, m.user_caption, m.blur_score, m.thumbhash,
                        (m.thumb_sm_relpath IS NOT NULL) AS has_thumb_sm,
                        (m.thumb_md_relpath IS NOT NULL) AS has_thumb_md,
-                       m.is_favorite, m.availability, m.live_photo_group_id,
+                       m.is_favorite, m.is_hidden, m.availability, m.live_photo_group_id,
                        e.camera_make, e.camera_model, e.lens_model, e.iso, e.aperture,
                        e.shutter_speed, e.focal_length, e.video_codec, e.audio_codec, e.fps,
                        COALESCE(p.thumb_state, 'pending') AS thumb_state, p.last_error
@@ -405,33 +646,13 @@ class CatalogRepository:
                 """,
                 (media_id,),
             ).fetchone()
-        if row is None:
-            return None
+            if row is None:
+                return None
+            alb_rows = conn.execute(
+                "SELECT album_id FROM album_items WHERE media_id = ?;", (media_id,)
+            ).fetchall()
 
-        grid_item = MediaGridItem(
-            id=str(row["id"]),
-            source_id=str(row["source_id"]),
-            source_name=str(row["source_name"]),
-            source_status=str(row["source_status"]),
-            relative_path=str(row["relative_path"]),
-            file_name=str(row["file_name"]),
-            extension=str(row["extension"]),
-            media_type=str(row["media_type"]),
-            size_bytes=int(row["size_bytes"]),
-            width=int(row["width"]) if row["width"] is not None else None,
-            height=int(row["height"]) if row["height"] is not None else None,
-            duration_ms=int(row["duration_ms"]) if row["duration_ms"] is not None else None,
-            captured_at_utc=str(row["captured_at_utc"]) if row["captured_at_utc"] else None,
-            date_source=str(row["date_source"]),
-            thumbhash=str(row["thumbhash"]) if row["thumbhash"] else None,
-            has_thumb_sm=bool(row["has_thumb_sm"]),
-            has_thumb_md=bool(row["has_thumb_md"]),
-            is_favorite=bool(row["is_favorite"]),
-            availability=str(row["availability"]),
-            live_photo_group_id=(
-                str(row["live_photo_group_id"]) if row["live_photo_group_id"] else None
-            ),
-        )
+        grid_item = _row_to_grid_item(row)
         return MediaDetailRecord(
             item=grid_item,
             captured_tz_offset=(
@@ -440,9 +661,6 @@ class CatalogRepository:
             orientation=int(row["orientation"] or 1),
             gps_lat=float(row["gps_lat"]) if row["gps_lat"] is not None else None,
             gps_lon=float(row["gps_lon"]) if row["gps_lon"] is not None else None,
-            geo_country=str(row["geo_country"]) if row["geo_country"] else None,
-            geo_state=str(row["geo_state"]) if row["geo_state"] else None,
-            geo_city=str(row["geo_city"]) if row["geo_city"] else None,
             geo_locality=str(row["geo_locality"]) if row["geo_locality"] else None,
             user_caption=str(row["user_caption"]) if row["user_caption"] else None,
             blur_score=float(row["blur_score"]) if row["blur_score"] is not None else None,
@@ -458,7 +676,436 @@ class CatalogRepository:
             fps=float(row["fps"]) if row["fps"] is not None else None,
             thumb_state=str(row["thumb_state"]),
             last_error=str(row["last_error"]) if row["last_error"] else None,
+            album_ids=[str(r["album_id"]) for r in alb_rows],
         )
+
+    def update_media_metadata(
+        self,
+        media_id: str,
+        updates: dict[str, Any],
+    ) -> MediaDetailRecord | None:
+        """Apply non-destructive DB overrides (favorite, hidden, caption, date, location)."""
+        now = _utc_now_iso()
+        set_parts: list[str] = []
+        params: list[object] = []
+
+        if "is_favorite" in updates:
+            set_parts.append("is_favorite = ?")
+            params.append(1 if updates["is_favorite"] else 0)
+        if "is_hidden" in updates:
+            set_parts.append("is_hidden = ?")
+            params.append(1 if updates["is_hidden"] else 0)
+        if "user_caption" in updates:
+            set_parts.append("user_caption = ?")
+            val = updates["user_caption"]
+            params.append(str(val).strip() if val is not None and str(val).strip() else None)
+        if "captured_at_utc" in updates and updates["captured_at_utc"]:
+            set_parts.append("captured_at_utc = ?")
+            params.append(str(updates["captured_at_utc"]))
+            set_parts.append("date_source = 'user_override'")
+        for geo_col in ("geo_country", "geo_state", "geo_city", "geo_locality"):
+            if geo_col in updates:
+                val = updates[geo_col]
+                cleaned = str(val).strip() if val is not None and str(val).strip() else None
+                set_parts.append(f"{geo_col} = ?")
+                params.append(cleaned)
+
+        if not set_parts:
+            return self.get_media_detail(media_id)
+
+        set_parts.append("updated_at = ?")
+        params.append(now)
+        params.append(media_id)
+
+        with self._db.transaction() as conn:
+            cursor = conn.execute(
+                f"UPDATE media_items SET {', '.join(set_parts)} WHERE id = ?;",
+                params,
+            )
+            if cursor.rowcount == 0:
+                return None
+            self._refresh_media_fts(conn, media_id)
+
+        return self.get_media_detail(media_id)
+
+    def batch_update_media(
+        self,
+        media_ids: list[str],
+        *,
+        is_favorite: bool | None = None,
+        is_hidden: bool | None = None,
+    ) -> int:
+        if not media_ids:
+            return 0
+        set_parts: list[str] = []
+        params: list[object] = []
+        if is_favorite is not None:
+            set_parts.append("is_favorite = ?")
+            params.append(1 if is_favorite else 0)
+        if is_hidden is not None:
+            set_parts.append("is_hidden = ?")
+            params.append(1 if is_hidden else 0)
+        if not set_parts:
+            return 0
+
+        set_parts.append("updated_at = ?")
+        params.append(_utc_now_iso())
+        placeholders = ",".join("?" for _ in media_ids)
+        with self._db.transaction() as conn:
+            cursor = conn.execute(
+                f"UPDATE media_items SET {', '.join(set_parts)} WHERE id IN ({placeholders});",
+                [*params, *media_ids],
+            )
+            return int(cursor.rowcount)
+
+    def _refresh_media_fts(self, conn: sqlite3.Connection, media_id: str) -> None:
+        row = conn.execute(
+            """
+            SELECT file_name, user_caption, geo_country, geo_state, geo_city, geo_locality, ocr_text
+            FROM media_items
+            WHERE id = ?;
+            """,
+            (media_id,),
+        ).fetchone()
+        if row is None:
+            return
+        album_rows = conn.execute(
+            """
+            SELECT a.title
+            FROM albums a
+            JOIN album_items ai ON ai.album_id = a.id
+            WHERE ai.media_id = ?;
+            """,
+            (media_id,),
+        ).fetchall()
+        album_text = " ".join(str(r["title"]) for r in album_rows)
+        geo_text = format_geo_text(
+            row["geo_country"], row["geo_state"], row["geo_city"], row["geo_locality"]
+        )
+        conn.execute(
+            """
+            UPDATE media_fts
+            SET file_name = ?,
+                user_caption = ?,
+                geo_text = ?,
+                album_text = ?,
+                ocr_text = ?
+            WHERE media_id = ?;
+            """,
+            (
+                str(row["file_name"]),
+                str(row["user_caption"] or ""),
+                geo_text,
+                album_text,
+                str(row["ocr_text"] or ""),
+                media_id,
+            ),
+        )
+
+    # --- Virtual Manual & Smart Albums ---
+
+    def _count_smart_album(
+        self,
+        conn: sqlite3.Connection,
+        smart_filter: dict[str, Any],
+    ) -> tuple[int, str | None]:
+        where_clauses = ["m.is_hidden = 0", "m.availability IN ('available', 'offline')"]
+        joins: list[str] = []
+        params: list[object] = []
+        _apply_smart_filter_clauses(smart_filter, where_clauses, joins, params)
+        join_sql = "\n".join(joins)
+        where_sql = " AND ".join(where_clauses)
+        cnt = int(
+            conn.execute(
+                f"SELECT COUNT(*) FROM media_items m {join_sql} WHERE {where_sql};",
+                params,
+            ).fetchone()[0]
+        )
+        cover_row = conn.execute(
+            f"""
+            SELECT m.id
+            FROM media_items m
+            {join_sql}
+            WHERE {where_sql}
+            ORDER BY m.captured_at_utc DESC, m.id DESC
+            LIMIT 1;
+            """,
+            params,
+        ).fetchone()
+        return cnt, str(cover_row["id"]) if cover_row else None
+
+    def list_albums(self) -> list[AlbumRecord]:
+        with self._db.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT a.id, a.title, a.description, a.album_type, a.smart_filter_json,
+                       a.cover_media_id, a.created_at, a.updated_at,
+                       COUNT(ai.media_id) AS manual_count,
+                       (
+                           SELECT m.id
+                           FROM album_items ai2
+                           JOIN media_items m ON m.id = ai2.media_id
+                           WHERE ai2.album_id = a.id
+                             AND m.availability IN ('available', 'offline')
+                           ORDER BY m.captured_at_utc DESC
+                           LIMIT 1
+                       ) AS fallback_cover_id
+                FROM albums a
+                LEFT JOIN album_items ai ON ai.album_id = a.id
+                LEFT JOIN media_items m_cnt
+                    ON m_cnt.id = ai.media_id AND m_cnt.availability IN ('available', 'offline')
+                GROUP BY a.id
+                ORDER BY a.updated_at DESC, a.title COLLATE NOCASE ASC;
+                """
+            ).fetchall()
+
+            results: list[AlbumRecord] = []
+            for row in rows:
+                atype = str(row["album_type"])
+                smart = (
+                    json.loads(str(row["smart_filter_json"]))
+                    if row["smart_filter_json"]
+                    else None
+                )
+                if atype == "smart":
+                    item_count, auto_cover = self._count_smart_album(conn, smart or {})
+                    cover_id = str(row["cover_media_id"]) if row["cover_media_id"] else auto_cover
+                else:
+                    item_count = int(row["manual_count"])
+                    cover_id = (
+                        str(row["cover_media_id"])
+                        if row["cover_media_id"]
+                        else (str(row["fallback_cover_id"]) if row["fallback_cover_id"] else None)
+                    )
+                results.append(
+                    AlbumRecord(
+                        id=str(row["id"]),
+                        title=str(row["title"]),
+                        description=str(row["description"]) if row["description"] else None,
+                        album_type=atype,
+                        smart_filter=smart,
+                        cover_media_id=cover_id,
+                        item_count=item_count,
+                        created_at=str(row["created_at"]),
+                        updated_at=str(row["updated_at"]),
+                    )
+                )
+        return results
+
+    def create_album(
+        self,
+        *,
+        title: str,
+        description: str | None = None,
+        album_type: str = "manual",
+        smart_filter: dict[str, Any] | None = None,
+    ) -> AlbumRecord:
+        now = _utc_now_iso()
+        album_id = str(uuid.uuid4())
+        smart_json = json.dumps(smart_filter) if album_type == "smart" else None
+        with self._db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO albums (
+                    id, title, description, album_type, smart_filter_json,
+                    created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?);
+                """,
+                (album_id, title.strip(), description, album_type, smart_json, now, now),
+            )
+        return next(a for a in self.list_albums() if a.id == album_id)
+
+    def update_album(self, album_id: str, updates: dict[str, Any]) -> AlbumRecord | None:
+        now = _utc_now_iso()
+        set_parts: list[str] = []
+        params: list[object] = []
+
+        if "title" in updates and updates["title"]:
+            set_parts.append("title = ?")
+            params.append(str(updates["title"]).strip())
+        if "description" in updates:
+            set_parts.append("description = ?")
+            params.append(updates["description"])
+        if "cover_media_id" in updates:
+            set_parts.append("cover_media_id = ?")
+            params.append(updates["cover_media_id"])
+        if "smart_filter" in updates:
+            set_parts.append("smart_filter_json = ?")
+            params.append(
+                json.dumps(updates["smart_filter"]) if updates["smart_filter"] is not None else None
+            )
+
+        if not set_parts:
+            return next((a for a in self.list_albums() if a.id == album_id), None)
+
+        set_parts.append("updated_at = ?")
+        params.append(now)
+        params.append(album_id)
+        with self._db.transaction() as conn:
+            cursor = conn.execute(
+                f"UPDATE albums SET {', '.join(set_parts)} WHERE id = ?;",
+                params,
+            )
+            if cursor.rowcount == 0:
+                return None
+            if "title" in updates:
+                mids = [
+                    str(r["media_id"])
+                    for r in conn.execute(
+                        "SELECT media_id FROM album_items WHERE album_id = ?;", (album_id,)
+                    ).fetchall()
+                ]
+                for mid in mids:
+                    self._refresh_media_fts(conn, mid)
+
+        return next((a for a in self.list_albums() if a.id == album_id), None)
+
+    def delete_album(self, album_id: str) -> bool:
+        """Delete a virtual album and its links without ever touching original media files."""
+        with self._db.transaction() as conn:
+            mids = [
+                str(r["media_id"])
+                for r in conn.execute(
+                    "SELECT media_id FROM album_items WHERE album_id = ?;", (album_id,)
+                ).fetchall()
+            ]
+            cursor = conn.execute("DELETE FROM albums WHERE id = ?;", (album_id,))
+            if cursor.rowcount == 0:
+                return False
+            for mid in mids:
+                self._refresh_media_fts(conn, mid)
+            return True
+
+    def add_items_to_album(self, album_id: str, media_ids: list[str]) -> int:
+        now = _utc_now_iso()
+        added = 0
+        with self._db.transaction() as conn:
+            alb = conn.execute(
+                "SELECT album_type FROM albums WHERE id = ?;", (album_id,)
+            ).fetchone()
+            if alb is None:
+                raise KeyError(f"Album '{album_id}' not found.")
+            if str(alb["album_type"]) != "manual":
+                raise ValueError("Cannot manually add items to a smart rule-based album.")
+
+            for mid in media_ids:
+                cursor = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO album_items (album_id, media_id, added_at)
+                    VALUES (?, ?, ?);
+                    """,
+                    (album_id, mid, now),
+                )
+                if cursor.rowcount > 0:
+                    added += 1
+                    self._refresh_media_fts(conn, mid)
+            conn.execute("UPDATE albums SET updated_at = ? WHERE id = ?;", (now, album_id))
+        return added
+
+    def remove_items_from_album(self, album_id: str, media_ids: list[str]) -> int:
+        if not media_ids:
+            return 0
+        now = _utc_now_iso()
+        placeholders = ",".join("?" for _ in media_ids)
+        with self._db.transaction() as conn:
+            cursor = conn.execute(
+                f"DELETE FROM album_items WHERE album_id = ? AND media_id IN ({placeholders});",
+                [album_id, *media_ids],
+            )
+            for mid in media_ids:
+                self._refresh_media_fts(conn, mid)
+            conn.execute("UPDATE albums SET updated_at = ? WHERE id = ?;", (now, album_id))
+            return int(cursor.rowcount)
+
+    # --- Duplicate Groups ---
+
+    def list_duplicate_groups(
+        self,
+        *,
+        match_type: str | None = None,
+        status: str = "open",
+    ) -> list[DuplicateGroupRecord]:
+        where = ["status = ?"]
+        params: list[object] = [status]
+        if match_type in ("exact", "near"):
+            where.append("match_type = ?")
+            params.append(match_type)
+
+        with self._db.connection() as conn:
+            group_rows = conn.execute(
+                f"""
+                SELECT id, match_type, status, created_at, updated_at
+                FROM duplicate_groups
+                WHERE {' AND '.join(where)}
+                ORDER BY match_type ASC, created_at DESC;
+                """,
+                params,
+            ).fetchall()
+
+            groups: list[DuplicateGroupRecord] = []
+            for g in group_rows:
+                gid = str(g["id"])
+                member_rows = conn.execute(
+                    """
+                    SELECT dgi.similarity_score, dgi.is_recommended_keep, m.blur_score,
+                           m.id, m.source_id, s.name AS source_name, s.status AS source_status,
+                           m.relative_path, m.file_name, m.extension, m.media_type,
+                           m.size_bytes, m.width, m.height, m.duration_ms,
+                           m.captured_at_utc, m.date_source,
+                           m.geo_country, m.geo_state, m.geo_city, m.thumbhash,
+                           (m.thumb_sm_relpath IS NOT NULL) AS has_thumb_sm,
+                           (m.thumb_md_relpath IS NOT NULL) AS has_thumb_md,
+                           m.is_favorite, m.is_hidden, m.availability, m.live_photo_group_id
+                    FROM duplicate_group_items dgi
+                    JOIN media_items m ON m.id = dgi.media_id
+                    JOIN sources s ON s.id = m.source_id
+                    WHERE dgi.group_id = ?
+                      AND m.availability IN ('available', 'offline')
+                    ORDER BY dgi.is_recommended_keep DESC, m.size_bytes DESC;
+                    """,
+                    (gid,),
+                ).fetchall()
+                if len(member_rows) < 2 and status == "open":
+                    continue
+                groups.append(
+                    DuplicateGroupRecord(
+                        id=gid,
+                        match_type=str(g["match_type"]),
+                        status=str(g["status"]),
+                        created_at=str(g["created_at"]),
+                        updated_at=str(g["updated_at"]),
+                        items=[
+                            DuplicateMemberRecord(
+                                media=_row_to_grid_item(mr),
+                                similarity_score=float(mr["similarity_score"]),
+                                is_recommended_keep=bool(mr["is_recommended_keep"]),
+                                blur_score=(
+                                    float(mr["blur_score"])
+                                    if mr["blur_score"] is not None
+                                    else None
+                                ),
+                            )
+                            for mr in member_rows
+                        ],
+                    )
+                )
+        return groups
+
+    def dismiss_duplicate_group(self, group_id: str) -> bool:
+        now = _utc_now_iso()
+        with self._db.transaction() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE duplicate_groups
+                SET status = 'dismissed', updated_at = ?
+                WHERE id = ?;
+                """,
+                (now, group_id),
+            )
+            return cursor.rowcount > 0
+
+    # --- File Access & Audit ---
 
     def get_media_file_ref(self, media_id: str) -> MediaFileRef | None:
         with self._db.connection() as conn:
@@ -499,6 +1146,7 @@ class CatalogRepository:
         md_relpath: str | None,
         thumbhash: str | None,
         blur_score: float | None,
+        phash: str | None = None,
         status: str,
         error: str | None,
     ) -> None:
@@ -511,18 +1159,22 @@ class CatalogRepository:
                     thumb_md_relpath = COALESCE(?, thumb_md_relpath),
                     thumbhash = COALESCE(?, thumbhash),
                     blur_score = COALESCE(?, blur_score),
+                    phash = COALESCE(?, phash),
                     updated_at = ?
                 WHERE id = ?;
                 """,
-                (sm_relpath, md_relpath, thumbhash, blur_score, now, media_id),
+                (sm_relpath, md_relpath, thumbhash, blur_score, phash, now, media_id),
             )
             conn.execute(
                 """
                 UPDATE media_pipeline_state
-                SET thumb_state = ?, last_error = ?, updated_at = ?
+                SET thumb_state = ?,
+                    phash_state = CASE WHEN ? IS NOT NULL THEN 'done' ELSE phash_state END,
+                    last_error = ?,
+                    updated_at = ?
                 WHERE media_id = ?;
                 """,
-                (status, error, now, media_id),
+                (status, phash, error, now, media_id),
             )
 
     def resolve_original_path(self, ref: MediaFileRef) -> Path | None:

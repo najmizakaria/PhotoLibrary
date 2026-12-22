@@ -1,22 +1,33 @@
 import { useEffect, useState } from "react";
 import {
+  Check,
   ChevronLeft,
   ChevronRight,
+  Edit3,
+  Eye,
+  EyeOff,
   Film,
+  FolderPlus,
+  Heart,
   Info,
+  MapPin,
+  Trash2,
   WifiOff,
   X,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
 import { engineApi, mediaOriginalUrl, mediaThumbUrl } from "../api/client";
-import type { MediaDetail, MediaItem } from "../api/types";
+import type { Album, MediaDetail, MediaItem, SafeDeleteMode } from "../api/types";
 
 interface LightboxModalProps {
   items: MediaItem[];
   index: number;
+  albums: Album[];
+  safeDeleteMode: SafeDeleteMode;
   onClose: () => void;
   onNavigate: (nextIndex: number) => void;
+  onMediaChanged: () => void;
 }
 
 function formatBytes(bytes: number): string {
@@ -49,61 +60,189 @@ function formatDateSource(source: string): string {
     case "filename":
       return "Filename pattern";
     case "user_override":
-      return "Manual override";
+      return "Manual DB override (Original untouched)";
     default:
       return "File modified time (Low)";
   }
 }
 
+function toDatetimeLocalValue(isoUtc: string | null): string {
+  if (!isoUtc) return "";
+  const d = new Date(isoUtc);
+  if (Number.isNaN(d.getTime())) return "";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
 export function LightboxModal({
   items,
   index,
+  albums,
+  safeDeleteMode,
   onClose,
   onNavigate,
+  onMediaChanged,
 }: LightboxModalProps) {
   const item = items[index];
   const [detail, setDetail] = useState<MediaDetail | null>(null);
   const [showInfo, setShowInfo] = useState(true);
   const [zoomed, setZoomed] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [confirmTrash, setConfirmTrash] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [drawerMsg, setDrawerMsg] = useState<string | null>(null);
+
+  // Editable non-destructive metadata draft
+  const [captionDraft, setCaptionDraft] = useState("");
+  const [dateDraft, setDateDraft] = useState("");
+  const [cityDraft, setCityDraft] = useState("");
+  const [stateDraft, setStateDraft] = useState("");
+  const [countryDraft, setCountryDraft] = useState("");
 
   const hasPrev = index > 0;
   const hasNext = index < items.length - 1;
   const isOffline = item.availability === "offline" || item.source_status === "offline";
+  const manualAlbums = albums.filter((a) => a.album_type === "manual");
+  const isFavorite = detail ? detail.is_favorite : item.is_favorite;
+  const isHidden = detail ? detail.is_hidden : item.is_hidden;
+
+  const loadDetail = async (mediaId: string) => {
+    try {
+      const res = await engineApi.getMediaDetail(mediaId);
+      setDetail(res);
+      setCaptionDraft(res.user_caption ?? "");
+      setDateDraft(toDatetimeLocalValue(res.captured_at_utc));
+      setCityDraft(res.geo_city ?? "");
+      setStateDraft(res.geo_state ?? "");
+      setCountryDraft(res.geo_country ?? "");
+    } catch {
+      // Keep base item info visible
+    }
+  };
 
   useEffect(() => {
     setZoomed(false);
+    setEditing(false);
+    setConfirmTrash(false);
+    setDrawerMsg(null);
     setDetail(null);
-    let cancelled = false;
-    void engineApi
-      .getMediaDetail(item.id)
-      .then((res) => {
-        if (!cancelled) setDetail(res);
-      })
-      .catch(() => {
-        // Keep base item info visible
-      });
-    return () => {
-      cancelled = true;
-    };
+    void loadDetail(item.id);
   }, [item.id]);
+
+  const handleToggleFavorite = async () => {
+    setSaving(true);
+    try {
+      const next = await engineApi.updateMediaMetadata(item.id, {
+        is_favorite: !isFavorite,
+      });
+      setDetail(next);
+      onMediaChanged();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleToggleHidden = async () => {
+    setSaving(true);
+    try {
+      const next = await engineApi.updateMediaMetadata(item.id, {
+        is_hidden: !isHidden,
+      });
+      setDetail(next);
+      setDrawerMsg(next.is_hidden ? "Item hidden from main timeline." : "Item restored to timeline.");
+      onMediaChanged();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSaveMetadata = async () => {
+    setSaving(true);
+    setDrawerMsg(null);
+    try {
+      const patch: Record<string, string | null> = {
+        user_caption: captionDraft,
+        geo_city: cityDraft,
+        geo_state: stateDraft,
+        geo_country: countryDraft,
+      };
+      if (dateDraft) {
+        const parsed = new Date(dateDraft);
+        if (!Number.isNaN(parsed.getTime())) {
+          patch.captured_at_utc = parsed.toISOString();
+        }
+      }
+      const next = await engineApi.updateMediaMetadata(item.id, patch);
+      setDetail(next);
+      setEditing(false);
+      setDrawerMsg("Saved to local catalog (original file untouched).");
+      onMediaChanged();
+    } catch (err) {
+      setDrawerMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleToggleAlbum = async (albumId: string) => {
+    if (!detail) return;
+    setSaving(true);
+    try {
+      const member = detail.album_ids.includes(albumId);
+      if (member) {
+        await engineApi.removeItemsFromAlbum(albumId, [item.id]);
+      } else {
+        await engineApi.addItemsToAlbum(albumId, [item.id]);
+      }
+      await loadDetail(item.id);
+      onMediaChanged();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSafeDelete = async () => {
+    setSaving(true);
+    try {
+      await engineApi.deleteOriginal(item.id);
+      onMediaChanged();
+      onClose();
+    } catch (err) {
+      setDrawerMsg(err instanceof Error ? err.message : String(err));
+      setConfirmTrash(false);
+    } finally {
+      setSaving(false);
+    }
+  };
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      const inInput =
+        target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA");
       if (event.key === "Escape") {
-        onClose();
+        if (editing) {
+          setEditing(false);
+        } else {
+          onClose();
+        }
+      } else if (inInput) {
+        return;
       } else if (event.key === "ArrowLeft" && hasPrev) {
         onNavigate(index - 1);
       } else if (event.key === "ArrowRight" && hasNext) {
         onNavigate(index + 1);
       } else if (event.key.toLowerCase() === "i") {
         setShowInfo((prev) => !prev);
+      } else if (event.key.toLowerCase() === "f") {
+        void handleToggleFavorite();
       } else if (event.key.toLowerCase() === "z" && item.media_type === "photo") {
         setZoomed((prev) => !prev);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [hasNext, hasPrev, index, item.media_type, onClose, onNavigate]);
+  });
 
   const photoSrc =
     zoomed && !isOffline
@@ -114,12 +253,22 @@ export function LightboxModal({
           ? mediaOriginalUrl(item.id)
           : mediaThumbUrl(item.id, "sm");
 
-  const capturedDisplay = item.captured_at_utc
-    ? new Date(item.captured_at_utc).toLocaleString(undefined, {
+  const effectiveCaptured = detail?.captured_at_utc ?? item.captured_at_utc;
+  const effectiveDateSource = detail?.date_source ?? item.date_source;
+  const capturedDisplay = effectiveCaptured
+    ? new Date(effectiveCaptured).toLocaleString(undefined, {
         dateStyle: "medium",
         timeStyle: "short",
       })
     : "Unknown date";
+
+  const locationLine = [
+    detail?.geo_city ?? item.geo_city,
+    detail?.geo_state ?? item.geo_state,
+    detail?.geo_country ?? item.geo_country,
+  ]
+    .filter(Boolean)
+    .join(", ");
 
   return (
     <div
@@ -132,6 +281,12 @@ export function LightboxModal({
         <div className="lightbox-title-group">
           <span className="lightbox-filename">{item.file_name}</span>
           <span className="lightbox-meta-pill">{item.source_name}</span>
+          {locationLine && (
+            <span className="lightbox-meta-pill">
+              <MapPin size={12} style={{ marginRight: 4, verticalAlign: "-2px" }} />
+              {locationLine}
+            </span>
+          )}
           {isOffline && (
             <span className="lightbox-offline-pill">
               <WifiOff size={13} aria-hidden="true" />
@@ -141,6 +296,16 @@ export function LightboxModal({
         </div>
 
         <div className="lightbox-controls">
+          <button
+            type="button"
+            className={`lightbox-icon-btn ${isFavorite ? "fav-active" : ""}`}
+            onClick={() => void handleToggleFavorite()}
+            disabled={saving}
+            aria-label={isFavorite ? "Remove from favorites" : "Add to favorites"}
+            title="Favorite (F)"
+          >
+            <Heart size={19} fill={isFavorite ? "currentColor" : "none"} />
+          </button>
           {item.media_type === "photo" && !isOffline && (
             <button
               type="button"
@@ -157,7 +322,7 @@ export function LightboxModal({
             className={`lightbox-icon-btn ${showInfo ? "active" : ""}`}
             onClick={() => setShowInfo((prev) => !prev)}
             aria-label="Toggle info panel"
-            title="Toggle EXIF & source details (I)"
+            title="Toggle EXIF & details (I)"
           >
             <Info size={19} />
           </button>
@@ -239,13 +404,103 @@ export function LightboxModal({
 
         {showInfo && (
           <aside className="lightbox-drawer" aria-label="Media details">
-            <h3>Details</h3>
-
-            <div className="drawer-section">
-              <div className="drawer-label">Captured</div>
-              <div className="drawer-value">{capturedDisplay}</div>
-              <div className="drawer-hint">{formatDateSource(item.date_source)}</div>
+            <div className="drawer-header-row">
+              <h3>Details</h3>
+              <button
+                type="button"
+                className="drawer-action-btn"
+                onClick={() => setEditing((prev) => !prev)}
+              >
+                <Edit3 size={13} aria-hidden="true" />
+                {editing ? "Cancel" : "Edit Info"}
+              </button>
             </div>
+
+            {drawerMsg && <div className="drawer-status-msg">{drawerMsg}</div>}
+
+            {editing ? (
+              <div className="drawer-edit-form">
+                <label className="drawer-field">
+                  <span>Caption</span>
+                  <input
+                    type="text"
+                    value={captionDraft}
+                    onChange={(e) => setCaptionDraft(e.target.value)}
+                    placeholder="Add searchable caption..."
+                  />
+                </label>
+                <label className="drawer-field">
+                  <span>Capture Date & Time (DB Override)</span>
+                  <input
+                    type="datetime-local"
+                    value={dateDraft}
+                    onChange={(e) => setDateDraft(e.target.value)}
+                  />
+                </label>
+                <label className="drawer-field">
+                  <span>City</span>
+                  <input
+                    type="text"
+                    value={cityDraft}
+                    onChange={(e) => setCityDraft(e.target.value)}
+                    placeholder="e.g. Kuala Terengganu"
+                  />
+                </label>
+                <label className="drawer-field">
+                  <span>State / Region</span>
+                  <input
+                    type="text"
+                    value={stateDraft}
+                    onChange={(e) => setStateDraft(e.target.value)}
+                    placeholder="e.g. Terengganu"
+                  />
+                </label>
+                <label className="drawer-field">
+                  <span>Country</span>
+                  <input
+                    type="text"
+                    value={countryDraft}
+                    onChange={(e) => setCountryDraft(e.target.value)}
+                    placeholder="e.g. Malaysia"
+                  />
+                </label>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  disabled={saving}
+                  onClick={() => void handleSaveMetadata()}
+                >
+                  {saving ? "Saving..." : "Save to Catalog"}
+                </button>
+              </div>
+            ) : (
+              <>
+                {detail?.user_caption && (
+                  <div className="drawer-section">
+                    <div className="drawer-label">Caption</div>
+                    <div className="drawer-value">{detail.user_caption}</div>
+                  </div>
+                )}
+
+                <div className="drawer-section">
+                  <div className="drawer-label">Captured</div>
+                  <div className="drawer-value">{capturedDisplay}</div>
+                  <div className="drawer-hint">{formatDateSource(effectiveDateSource)}</div>
+                </div>
+
+                {locationLine && (
+                  <div className="drawer-section">
+                    <div className="drawer-label">Location (Offline Geo)</div>
+                    <div className="drawer-value">{locationLine}</div>
+                    {detail && detail.gps_lat !== null && detail.gps_lon !== null && (
+                      <div className="drawer-mono">
+                        {detail.gps_lat.toFixed(5)}, {detail.gps_lon.toFixed(5)}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </>
+            )}
 
             <div className="drawer-section">
               <div className="drawer-label">Source & File</div>
@@ -261,6 +516,29 @@ export function LightboxModal({
                   : ""}
               </div>
             </div>
+
+            {manualAlbums.length > 0 && (
+              <div className="drawer-section">
+                <div className="drawer-label">Virtual Albums</div>
+                <div className="drawer-albums-list">
+                  {manualAlbums.map((alb) => {
+                    const included = detail?.album_ids.includes(alb.id) ?? false;
+                    return (
+                      <button
+                        key={alb.id}
+                        type="button"
+                        className={`drawer-album-chip ${included ? "included" : ""}`}
+                        disabled={saving || !detail}
+                        onClick={() => void handleToggleAlbum(alb.id)}
+                      >
+                        {included ? <Check size={12} /> : <FolderPlus size={12} />}
+                        {alb.title}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             {detail && (detail.camera_make || detail.camera_model || detail.lens_model) && (
               <div className="drawer-section">
@@ -297,21 +575,52 @@ export function LightboxModal({
               </div>
             )}
 
-            {detail && detail.gps_lat !== null && detail.gps_lon !== null && (
-              <div className="drawer-section">
-                <div className="drawer-label">GPS Coordinates</div>
-                <div className="drawer-mono">
-                  {detail.gps_lat.toFixed(5)}, {detail.gps_lon.toFixed(5)}
-                </div>
-              </div>
-            )}
+            <div className="drawer-footer-actions">
+              <button
+                type="button"
+                className="drawer-action-btn"
+                disabled={saving}
+                onClick={() => void handleToggleHidden()}
+              >
+                {isHidden ? <Eye size={14} /> : <EyeOff size={14} />}
+                {isHidden ? "Unhide Photo" : "Hide from Timeline"}
+              </button>
 
-            <div className="drawer-section">
-              <div className="drawer-label">Shortcuts</div>
-              <div className="drawer-hint">
-                <code>← / →</code> Navigate • <code>I</code> Info • <code>Z</code> Zoom •{" "}
-                <code>Esc</code> Close
-              </div>
+              {!isOffline &&
+                (confirmTrash ? (
+                  <div className="confirm-row">
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-danger"
+                      disabled={saving}
+                      onClick={() => void handleSafeDelete()}
+                    >
+                      Confirm{" "}
+                      {safeDeleteMode === "quarantine" ? "Quarantine" : "Recycle Bin"}
+                    </button>
+                    <button
+                      type="button"
+                      className="drawer-action-btn"
+                      onClick={() => setConfirmTrash(false)}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className="drawer-action-btn danger"
+                    onClick={() => setConfirmTrash(true)}
+                  >
+                    <Trash2 size={14} />
+                    Move Original to{" "}
+                    {safeDeleteMode === "quarantine" ? "Quarantine" : "Recycle Bin"}
+                  </button>
+                ))}
+            </div>
+
+            <div className="drawer-hint">
+              <code>←/→</code> Nav • <code>F</code> Fav • <code>I</code> Info • <code>Z</code> Zoom
             </div>
           </aside>
         )}

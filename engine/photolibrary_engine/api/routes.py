@@ -1,4 +1,4 @@
-"""Loopback REST and WebSocket endpoints for PhotoLibrary (M0 + M1)."""
+"""Loopback REST and WebSocket endpoints for PhotoLibrary (M0 + M1 + M2)."""
 
 from __future__ import annotations
 
@@ -16,17 +16,46 @@ from fastapi.responses import FileResponse
 from .. import __version__
 from ..auth import SessionAuth, verify_websocket_auth
 from ..config import UserSettings, recommended_threads_for_profile
-from ..db.repository import MediaGridItem, SourceRecord
+from ..db.repository import (
+    AlbumRecord,
+    DuplicateGroupRecord,
+    MediaDetailRecord,
+    MediaGridItem,
+    SourceRecord,
+)
 from ..media import detect_optional_media_tools, generate_thumbnails
 from ..scanner import resolve_source_location
+from ..scanner.duplicates import scan_duplicates
+from ..scanner.importer import execute_import, preview_import
+from ..scanner.safe_delete import safe_delete_original
 from .schemas import (
+    AlbumCreateRequest,
+    AlbumItemsMutationResponse,
+    AlbumItemsRequest,
+    AlbumPatchRequest,
+    AlbumResponse,
     CatalogSummaryResponse,
+    DeleteOriginalRequest,
+    DeleteOriginalResponse,
+    DuplicateGroupResponse,
+    DuplicateMemberResponse,
+    DuplicateScanRequest,
+    DuplicateScanResponse,
     EngineStatusResponse,
+    FacetCountResponse,
     FolderPickResponse,
     HealthResponse,
+    ImportExecuteRequest,
+    ImportExecuteResponse,
+    ImportPreviewRequest,
+    ImportPreviewResponse,
+    LibraryFacetsResponse,
+    MediaBatchRequest,
+    MediaBatchResponse,
     MediaDetailResponse,
     MediaItemResponse,
     MediaListResponse,
+    MediaPatchRequest,
     SettingsPatchRequest,
     ShutdownResponse,
     SourceCreateRequest,
@@ -72,13 +101,80 @@ def _to_media_item_response(item: MediaGridItem) -> MediaItemResponse:
         duration_ms=item.duration_ms,
         captured_at_utc=item.captured_at_utc,
         date_source=item.date_source,
+        geo_country=item.geo_country,
+        geo_state=item.geo_state,
+        geo_city=item.geo_city,
         thumbhash=item.thumbhash,
         has_thumb_sm=item.has_thumb_sm,
         has_thumb_md=item.has_thumb_md,
         is_favorite=item.is_favorite,
+        is_hidden=item.is_hidden,
         availability=item.availability,  # type: ignore[arg-type]
         live_photo_group_id=item.live_photo_group_id,
     )
+
+
+def _to_media_detail_response(detail: MediaDetailRecord) -> MediaDetailResponse:
+    base = _to_media_item_response(detail.item)
+    return MediaDetailResponse(
+        **base.model_dump(),
+        captured_tz_offset=detail.captured_tz_offset,
+        orientation=detail.orientation,
+        gps_lat=detail.gps_lat,
+        gps_lon=detail.gps_lon,
+        geo_locality=detail.geo_locality,
+        user_caption=detail.user_caption,
+        blur_score=detail.blur_score,
+        camera_make=detail.camera_make,
+        camera_model=detail.camera_model,
+        lens_model=detail.lens_model,
+        iso=detail.iso,
+        aperture=detail.aperture,
+        shutter_speed=detail.shutter_speed,
+        focal_length=detail.focal_length,
+        video_codec=detail.video_codec,
+        audio_codec=detail.audio_codec,
+        fps=detail.fps,
+        thumb_state=detail.thumb_state,
+        last_error=detail.last_error,
+        album_ids=detail.album_ids,
+    )
+
+
+def _to_album_response(record: AlbumRecord) -> AlbumResponse:
+    return AlbumResponse(
+        id=record.id,
+        title=record.title,
+        description=record.description,
+        album_type=record.album_type,  # type: ignore[arg-type]
+        smart_filter=record.smart_filter,
+        cover_media_id=record.cover_media_id,
+        item_count=record.item_count,
+        created_at=record.created_at,
+        updated_at=record.updated_at,
+    )
+
+
+def _to_duplicate_group_response(group: DuplicateGroupRecord) -> DuplicateGroupResponse:
+    return DuplicateGroupResponse(
+        id=group.id,
+        match_type=group.match_type,  # type: ignore[arg-type]
+        status=group.status,  # type: ignore[arg-type]
+        created_at=group.created_at,
+        updated_at=group.updated_at,
+        items=[
+            DuplicateMemberResponse(
+                media=_to_media_item_response(m.media),
+                similarity_score=m.similarity_score,
+                is_recommended_keep=m.is_recommended_keep,
+                blur_score=m.blur_score,
+            )
+            for m in group.items
+        ],
+    )
+
+
+# --- Health, Status & Settings ---
 
 
 @router.get("/health", response_model=HealthResponse, dependencies=[SessionAuth])
@@ -152,6 +248,9 @@ async def patch_settings(
     return saved
 
 
+# --- Source Registry ---
+
+
 @router.get("/sources", response_model=list[SourceResponse], dependencies=[SessionAuth])
 def list_sources(request: Request) -> list[SourceResponse]:
     records = request.app.state.repository.list_sources()
@@ -219,7 +318,7 @@ async def delete_source(source_id: str, request: Request) -> None:
     await request.app.state.event_hub.publish("source.unregistered", {"id": source_id})
 
 
-# --- Milestone 1: Sync Job Controls ---
+# --- Sync Controls ---
 
 
 @router.get("/sync/status", response_model=SyncStatusResponse, dependencies=[SessionAuth])
@@ -256,7 +355,7 @@ async def cancel_sync(request: Request) -> SyncStatusResponse:
     return SyncStatusResponse.model_validate(snapshot.to_dict())
 
 
-# --- Milestone 1: Unified Chronological Gallery & Media Streaming ---
+# --- Unified Chronological Gallery, Metadata Overrides & Safe Deletion ---
 
 
 @router.get("/media", response_model=MediaListResponse, dependencies=[SessionAuth])
@@ -268,6 +367,13 @@ def list_media(
     media_type: Literal["photo", "video"] | None = Query(default=None),
     year_month: str | None = Query(default=None),
     search: str | None = Query(default=None),
+    favorites_only: bool = Query(default=False),
+    show_hidden: bool = Query(default=False),
+    album_id: str | None = Query(default=None),
+    geo_country: str | None = Query(default=None),
+    geo_state: str | None = Query(default=None),
+    geo_city: str | None = Query(default=None),
+    camera: str | None = Query(default=None),
 ) -> MediaListResponse:
     items, total = request.app.state.repository.list_media(
         limit=limit,
@@ -276,6 +382,13 @@ def list_media(
         media_type=media_type,
         year_month=year_month,
         search=search,
+        favorites_only=favorites_only,
+        show_hidden=show_hidden,
+        album_id=album_id,
+        geo_country=geo_country,
+        geo_state=geo_state,
+        geo_city=geo_city,
+        camera=camera,
     )
     return MediaListResponse(
         items=[_to_media_item_response(item) for item in items],
@@ -295,12 +408,46 @@ def list_media_buckets(
     request: Request,
     source_id: str | None = Query(default=None),
     media_type: Literal["photo", "video"] | None = Query(default=None),
+    favorites_only: bool = Query(default=False),
+    geo_state: str | None = Query(default=None),
 ) -> list[TimelineBucketResponse]:
     buckets = request.app.state.repository.list_media_buckets(
         source_id=source_id,
         media_type=media_type,
+        favorites_only=favorites_only,
+        geo_state=geo_state,
     )
     return [TimelineBucketResponse(year_month=b.year_month, count=b.count) for b in buckets]
+
+
+@router.get(
+    "/media/facets",
+    response_model=LibraryFacetsResponse,
+    dependencies=[SessionAuth],
+)
+def get_media_facets(request: Request) -> LibraryFacetsResponse:
+    facets = request.app.state.repository.get_facets()
+    return LibraryFacetsResponse(
+        states=[FacetCountResponse(**f.__dict__) for f in facets.states],
+        countries=[FacetCountResponse(**f.__dict__) for f in facets.countries],
+        cameras=[FacetCountResponse(**f.__dict__) for f in facets.cameras],
+        favorites_count=facets.favorites_count,
+        hidden_count=facets.hidden_count,
+        open_duplicates_count=facets.open_duplicates_count,
+    )
+
+
+@router.post("/media/batch", response_model=MediaBatchResponse, dependencies=[SessionAuth])
+def batch_update_media(
+    payload: MediaBatchRequest,
+    request: Request,
+) -> MediaBatchResponse:
+    count = request.app.state.repository.batch_update_media(
+        payload.media_ids,
+        is_favorite=payload.is_favorite,
+        is_hidden=payload.is_hidden,
+    )
+    return MediaBatchResponse(updated_count=count)
 
 
 @router.get("/media/{media_id}", response_model=MediaDetailResponse, dependencies=[SessionAuth])
@@ -311,31 +458,70 @@ def get_media_detail(media_id: str, request: Request) -> MediaDetailResponse:
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Media item '{media_id}' not found.",
         )
-    base = _to_media_item_response(detail.item)
-    return MediaDetailResponse(
-        **base.model_dump(),
-        captured_tz_offset=detail.captured_tz_offset,
-        orientation=detail.orientation,
-        gps_lat=detail.gps_lat,
-        gps_lon=detail.gps_lon,
-        geo_country=detail.geo_country,
-        geo_state=detail.geo_state,
-        geo_city=detail.geo_city,
-        geo_locality=detail.geo_locality,
-        user_caption=detail.user_caption,
-        blur_score=detail.blur_score,
-        camera_make=detail.camera_make,
-        camera_model=detail.camera_model,
-        lens_model=detail.lens_model,
-        iso=detail.iso,
-        aperture=detail.aperture,
-        shutter_speed=detail.shutter_speed,
-        focal_length=detail.focal_length,
-        video_codec=detail.video_codec,
-        audio_codec=detail.audio_codec,
-        fps=detail.fps,
-        thumb_state=detail.thumb_state,
-        last_error=detail.last_error,
+    return _to_media_detail_response(detail)
+
+
+@router.patch("/media/{media_id}", response_model=MediaDetailResponse, dependencies=[SessionAuth])
+async def patch_media_metadata(
+    media_id: str,
+    payload: MediaPatchRequest,
+    request: Request,
+) -> MediaDetailResponse:
+    updates = payload.model_dump(exclude_unset=True)
+    detail = request.app.state.repository.update_media_metadata(media_id, updates)
+    if detail is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Media item '{media_id}' not found.",
+        )
+    response = _to_media_detail_response(detail)
+    await request.app.state.event_hub.publish("media.updated", {"id": media_id})
+    return response
+
+
+@router.post(
+    "/media/{media_id}/delete-original",
+    response_model=DeleteOriginalResponse,
+    dependencies=[SessionAuth],
+)
+async def delete_original_file(
+    media_id: str,
+    payload: DeleteOriginalRequest,
+    request: Request,
+) -> DeleteOriginalResponse:
+    if not payload.confirm:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Explicit confirmation (confirm=true) is required to delete an original file.",
+        )
+
+    settings: UserSettings = request.app.state.settings
+    try:
+        result = await asyncio.to_thread(
+            safe_delete_original,
+            db=request.app.state.db,
+            repository=request.app.state.repository,
+            media_id=media_id,
+            mode=settings.safe_delete_mode,
+            quarantine_dir=request.app.state.config.quarantine_dir,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Safe deletion failed: {exc}",
+        ) from exc
+
+    await request.app.state.event_hub.publish(
+        "media.trashed",
+        {"id": media_id, "mode": result.mode},
+    )
+    return DeleteOriginalResponse(
+        media_id=result.media_id,
+        mode=result.mode,
+        original_path=result.original_path,
+        quarantine_path=result.quarantine_path,
     )
 
 
@@ -361,7 +547,6 @@ async def get_media_thumbnail(
             headers={"Cache-Control": "private, max-age=31536000, immutable"},
         )
 
-    # P0 on-demand thumbnail generation fallback if source is currently online
     original_path = repo.resolve_original_path(ref)
     if original_path is None:
         raise HTTPException(
@@ -382,6 +567,7 @@ async def get_media_thumbnail(
         md_relpath=result.md_relpath,
         thumbhash=result.placeholder_data_uri,
         blur_score=result.blur_score,
+        phash=result.phash,
         status=result.status,
         error=result.error,
     )
@@ -420,6 +606,222 @@ def get_media_original(media_id: str, request: Request) -> FileResponse:
         media_type=guessed_type or "application/octet-stream",
         headers={"Cache-Control": "private, max-age=3600"},
     )
+
+
+# --- Virtual Manual & Smart Albums ---
+
+
+@router.get("/albums", response_model=list[AlbumResponse], dependencies=[SessionAuth])
+def list_albums(request: Request) -> list[AlbumResponse]:
+    return [_to_album_response(a) for a in request.app.state.repository.list_albums()]
+
+
+@router.post(
+    "/albums",
+    response_model=AlbumResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[SessionAuth],
+)
+async def create_album(payload: AlbumCreateRequest, request: Request) -> AlbumResponse:
+    record = request.app.state.repository.create_album(
+        title=payload.title,
+        description=payload.description,
+        album_type=payload.album_type,
+        smart_filter=payload.smart_filter,
+    )
+    resp = _to_album_response(record)
+    await request.app.state.event_hub.publish("album.created", resp.model_dump(mode="json"))
+    return resp
+
+
+@router.patch("/albums/{album_id}", response_model=AlbumResponse, dependencies=[SessionAuth])
+async def patch_album(
+    album_id: str,
+    payload: AlbumPatchRequest,
+    request: Request,
+) -> AlbumResponse:
+    updates = payload.model_dump(exclude_unset=True)
+    record = request.app.state.repository.update_album(album_id, updates)
+    if record is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Album '{album_id}' not found.",
+        )
+    resp = _to_album_response(record)
+    await request.app.state.event_hub.publish("album.updated", resp.model_dump(mode="json"))
+    return resp
+
+
+@router.delete(
+    "/albums/{album_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[SessionAuth],
+)
+async def delete_album(album_id: str, request: Request) -> None:
+    if not request.app.state.repository.delete_album(album_id):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Album '{album_id}' not found.",
+        )
+    await request.app.state.event_hub.publish("album.deleted", {"id": album_id})
+
+
+@router.post(
+    "/albums/{album_id}/items",
+    response_model=AlbumItemsMutationResponse,
+    dependencies=[SessionAuth],
+)
+def add_album_items(
+    album_id: str,
+    payload: AlbumItemsRequest,
+    request: Request,
+) -> AlbumItemsMutationResponse:
+    try:
+        count = request.app.state.repository.add_items_to_album(album_id, payload.media_ids)
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return AlbumItemsMutationResponse(affected_count=count)
+
+
+@router.delete(
+    "/albums/{album_id}/items",
+    response_model=AlbumItemsMutationResponse,
+    dependencies=[SessionAuth],
+)
+def remove_album_items(
+    album_id: str,
+    payload: AlbumItemsRequest,
+    request: Request,
+) -> AlbumItemsMutationResponse:
+    count = request.app.state.repository.remove_items_from_album(album_id, payload.media_ids)
+    return AlbumItemsMutationResponse(affected_count=count)
+
+
+# --- Duplicate Detection & Review ---
+
+
+@router.post(
+    "/duplicates/scan",
+    response_model=DuplicateScanResponse,
+    dependencies=[SessionAuth],
+)
+async def run_duplicate_scan(
+    request: Request,
+    payload: DuplicateScanRequest | None = None,
+) -> DuplicateScanResponse:
+    max_hamming = payload.max_hamming if payload is not None else 8
+    summary = await asyncio.to_thread(
+        scan_duplicates,
+        request.app.state.db,
+        request.app.state.config.thumbnails_dir,
+        max_hamming=max_hamming,
+    )
+    resp = DuplicateScanResponse(
+        exact_groups=summary.exact_groups,
+        near_groups=summary.near_groups,
+        total_open_groups=summary.total_open_groups,
+        dismissed_preserved=summary.dismissed_preserved,
+        phashes_backfilled=summary.phashes_backfilled,
+    )
+    await request.app.state.event_hub.publish("duplicates.scanned", resp.model_dump(mode="json"))
+    return resp
+
+
+@router.get(
+    "/duplicates",
+    response_model=list[DuplicateGroupResponse],
+    dependencies=[SessionAuth],
+)
+def list_duplicates(
+    request: Request,
+    match_type: Literal["exact", "near"] | None = Query(default=None),
+    group_status: Literal["open", "dismissed", "resolved"] = Query(default="open", alias="status"),
+) -> list[DuplicateGroupResponse]:
+    groups = request.app.state.repository.list_duplicate_groups(
+        match_type=match_type,
+        status=group_status,
+    )
+    return [_to_duplicate_group_response(g) for g in groups]
+
+
+@router.post(
+    "/duplicates/{group_id}/dismiss",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[SessionAuth],
+)
+def dismiss_duplicate_group(group_id: str, request: Request) -> None:
+    if not request.app.state.repository.dismiss_duplicate_group(group_id):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Duplicate group '{group_id}' not found.",
+        )
+
+
+# --- Optional Non-Destructive Copy-In Import Wizard ---
+
+
+@router.post(
+    "/import/preview",
+    response_model=ImportPreviewResponse,
+    dependencies=[SessionAuth],
+)
+async def import_preview(
+    payload: ImportPreviewRequest,
+    request: Request,
+) -> ImportPreviewResponse:
+    try:
+        result = await asyncio.to_thread(
+            preview_import,
+            request.app.state.db,
+            Path(payload.import_dir).expanduser(),
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+    return ImportPreviewResponse(
+        import_dir=result.import_dir,
+        total_found=result.total_found,
+        new_count=result.new_count,
+        duplicate_skipped_count=result.duplicate_skipped_count,
+        total_new_bytes=result.total_new_bytes,
+        sample_new_files=result.sample_new_files,
+    )
+
+
+@router.post(
+    "/import/execute",
+    response_model=ImportExecuteResponse,
+    dependencies=[SessionAuth],
+)
+async def import_execute(
+    payload: ImportExecuteRequest,
+    request: Request,
+) -> ImportExecuteResponse:
+    try:
+        result = await asyncio.to_thread(
+            execute_import,
+            request.app.state.db,
+            Path(payload.import_dir).expanduser(),
+            payload.target_source_id,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+    if payload.auto_sync and result.copied_count > 0:
+        await request.app.state.sync_manager.start(source_id=payload.target_source_id)
+
+    resp = ImportExecuteResponse(
+        target_source_id=result.target_source_id,
+        target_source_name=result.target_source_name,
+        copied_count=result.copied_count,
+        skipped_duplicates=result.skipped_duplicates,
+        failed_count=result.failed_count,
+        errors=result.errors,
+    )
+    await request.app.state.event_hub.publish("import.completed", resp.model_dump(mode="json"))
+    return resp
 
 
 # --- System Helpers ---
