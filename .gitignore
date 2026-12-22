@@ -1,0 +1,38 @@
+# --- Photo Library Runtime Data (NEVER commit personal media or databases) ---
+Library/
+Originals/
+Cache/
+Database/
+AI_Data/
+GeoData/
+Logs/
+*.db
+*.db-wal
+*.db-shm
+*.usearch
+*.enc
+*.zst
+
+# --- Python Engine ---
+engine/.venv/
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+dist/
+build/
+
+# --- React + Vite Desktop Web UI ---
+web/node_modules/
+web/dist/
+
+# --- IDE / OS ---
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
