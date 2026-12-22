@@ -1,4 +1,7 @@
 import type {
+  AiJobMode,
+  AiJobStatus,
+  AiOverview,
   Album,
   AlbumType,
   DuplicateGroup,
@@ -7,6 +10,7 @@ import type {
   EngineEvent,
   EngineStatus,
   FolderPickResult,
+  HybridSearchResponse,
   ImportExecuteResult,
   ImportPreview,
   LibraryFacets,
@@ -294,6 +298,42 @@ export const engineApi = {
     auto_sync?: boolean;
   }): Promise<ImportExecuteResult> {
     return requestJson<ImportExecuteResult>("/api/v1/import/execute", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  },
+
+  // --- Local AI & Hybrid Search ---
+
+  getAiStatus(): Promise<AiOverview> {
+    return requestJson<AiOverview>("/api/v1/ai/status");
+  },
+
+  startAiIndexing(mode: AiJobMode): Promise<AiJobStatus> {
+    return requestJson<AiJobStatus>("/api/v1/ai/index", {
+      method: "POST",
+      body: JSON.stringify({ mode }),
+    });
+  },
+
+  pauseAiIndexing(): Promise<AiJobStatus> {
+    return requestJson<AiJobStatus>("/api/v1/ai/pause", { method: "POST" });
+  },
+
+  resumeAiIndexing(): Promise<AiJobStatus> {
+    return requestJson<AiJobStatus>("/api/v1/ai/resume", { method: "POST" });
+  },
+
+  cancelAiIndexing(): Promise<AiJobStatus> {
+    return requestJson<AiJobStatus>("/api/v1/ai/cancel", { method: "POST" });
+  },
+
+  hybridSearch(input: {
+    query: string;
+    limit?: number;
+    disabled_kinds?: string[];
+  }): Promise<HybridSearchResponse> {
+    return requestJson<HybridSearchResponse>("/api/v1/search/hybrid", {
       method: "POST",
       body: JSON.stringify(input),
     });

@@ -326,3 +326,87 @@ class ShutdownResponse(BaseModel):
 class FolderPickResponse(BaseModel):
     path: str | None = None
     cancelled: bool = False
+
+
+# --- Milestone 3: Local AI Indexing & Hybrid Search ---
+
+
+class AiJobStatsResponse(BaseModel):
+    stage: str = "idle"
+    provider_used: str = "unloaded"
+    total_pending: int = 0
+    processed: int = 0
+    embedded: int = 0
+    ocr_processed: int = 0
+    ocr_text_found: int = 0
+    errors_count: int = 0
+    recent_errors: list[str] = Field(default_factory=list)
+
+
+class AiJobStatusResponse(BaseModel):
+    state: Literal[
+        "idle",
+        "downloading",
+        "running",
+        "paused",
+        "paused_battery",
+        "cancelling",
+        "completed",
+        "failed",
+    ]
+    mode: Literal["embeddings", "ocr", "all"] | None = None
+    started_at: str | None = None
+    finished_at: str | None = None
+    last_error: str | None = None
+    stats: AiJobStatsResponse
+
+
+class AiOverviewResponse(BaseModel):
+    accelerator_label: str
+    gpu_accelerated: bool
+    available_providers: list[str]
+    model_version: str
+    model_downloaded: bool
+    on_battery: bool
+    total_photos: int
+    embedded_photos: int
+    ocr_photos: int
+    indexed_vectors: int
+    job: AiJobStatusResponse
+
+
+class AiIndexStartRequest(BaseModel):
+    mode: Literal["embeddings", "ocr", "all"] = "embeddings"
+
+
+class ParsedChipResponse(BaseModel):
+    kind: str
+    label: str
+    value: str
+
+
+class HybridSearchRequest(BaseModel):
+    query: str = Field(min_length=1, max_length=300)
+    limit: int = Field(default=60, ge=1, le=200)
+    disabled_kinds: list[str] = Field(default_factory=list)
+
+
+class HybridSearchHitResponse(BaseModel):
+    media: MediaItemResponse
+    score: float
+    vector_similarity: float | None = None
+    fts_matched: bool = False
+    match_reasons: list[str] = Field(default_factory=list)
+
+
+class HybridSearchResponse(BaseModel):
+    raw_query: str
+    visual_query: str
+    chips: list[ParsedChipResponse]
+    hits: list[HybridSearchHitResponse]
+    total: int
+    used_vector_search: bool
+    used_fts_search: bool
+    model_ready: bool
+    indexed_vectors: int
+    latency_ms: float

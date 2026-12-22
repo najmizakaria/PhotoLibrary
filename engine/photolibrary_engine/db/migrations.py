@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Callable
 
-CURRENT_SCHEMA_VERSION = 1
+CURRENT_SCHEMA_VERSION = 2
 
 MIGRATION_V1_SQL = """
 -- 1. Registered media sources (managed folders & linked external drives)
@@ -269,8 +269,26 @@ CREATE VIRTUAL TABLE IF NOT EXISTS media_fts USING fts5(
 """
 
 
+MIGRATION_V2_SQL = """
+-- Map stable UUID media_items.id to compact 64-bit integer keys inside USearch HNSW index
+CREATE TABLE IF NOT EXISTS media_vectors (
+    media_id TEXT PRIMARY KEY REFERENCES media_items(id) ON DELETE CASCADE,
+    vector_key INTEGER NOT NULL UNIQUE,
+    model_ver TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_media_vectors_key ON media_vectors (vector_key);
+"""
+
+
 def _apply_v1(conn: sqlite3.Connection) -> None:
     for statement in _split_sql_statements(MIGRATION_V1_SQL):
+        conn.execute(statement)
+
+
+def _apply_v2(conn: sqlite3.Connection) -> None:
+    for statement in _split_sql_statements(MIGRATION_V2_SQL):
         conn.execute(statement)
 
 
@@ -296,6 +314,7 @@ def _split_sql_statements(script: str) -> list[str]:
 
 MIGRATIONS: list[tuple[int, Callable[[sqlite3.Connection], None]]] = [
     (1, _apply_v1),
+    (2, _apply_v2),
 ]
 
 

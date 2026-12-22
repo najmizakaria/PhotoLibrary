@@ -257,3 +257,76 @@ export interface FolderPickResult {
   path: string | null;
   cancelled: boolean;
 }
+
+export type AiJobMode = "embeddings" | "ocr" | "all";
+export type AiJobState =
+  | "idle"
+  | "downloading"
+  | "running"
+  | "paused"
+  | "paused_battery"
+  | "cancelling"
+  | "completed"
+  | "failed";
+
+export interface AiJobStats {
+  stage: string;
+  provider_used: string;
+  total_pending: number;
+  processed: number;
+  embedded: number;
+  ocr_processed: number;
+  ocr_text_found: number;
+  errors_count: number;
+  recent_errors: string[];
+}
+
+export interface AiJobStatus {
+  state: AiJobState;
+  mode: AiJobMode | null;
+  started_at: string | null;
+  finished_at: string | null;
+  last_error: string | null;
+  stats: AiJobStats;
+}
+
+export interface AiOverview {
+  accelerator_label: string;
+  gpu_accelerated: boolean;
+  available_providers: string[];
+  model_version: string;
+  model_downloaded: boolean;
+  on_battery: boolean;
+  total_photos: number;
+  embedded_photos: number;
+  ocr_photos: number;
+  indexed_vectors: number;
+  job: AiJobStatus;
+}
+
+export interface ParsedChip {
+  kind: string;
+  label: string;
+  value: string;
+}
+
+export interface HybridSearchHit {
+  media: MediaItem;
+  score: number;
+  vector_similarity: number | null;
+  fts_matched: boolean;
+  match_reasons: string[];
+}
+
+export interface HybridSearchResponse {
+  raw_query: string;
+  visual_query: string;
+  chips: ParsedChip[];
+  hits: HybridSearchHit[];
+  total: number;
+  used_vector_search: boolean;
+  used_fts_search: boolean;
+  model_ready: boolean;
+  indexed_vectors: number;
+  latency_ms: number;
+}

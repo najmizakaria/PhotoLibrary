@@ -11,6 +11,7 @@ from pathlib import Path
 import httpx
 
 from photolibrary_engine.__main__ import READY_PREFIX
+from photolibrary_engine.db import CURRENT_SCHEMA_VERSION
 
 
 def test_sidecar_cli_handshake_health_and_graceful_shutdown(tmp_path: Path) -> None:
@@ -73,7 +74,7 @@ def test_sidecar_cli_handshake_health_and_graceful_shutdown(tmp_path: Path) -> N
                 assert "PhotoLibrary" in landing.text
             status_resp = browser_client.get(f"{base_url}/api/v1/status")
             assert status_resp.status_code == 200
-            assert status_resp.json()["catalog"]["schema_version"] == 1
+            assert status_resp.json()["catalog"]["schema_version"] == CURRENT_SCHEMA_VERSION
 
         # Graceful authenticated shutdown exits cleanly
         shutdown = httpx.post(f"{base_url}/api/v1/system/shutdown", headers=headers, timeout=5.0)

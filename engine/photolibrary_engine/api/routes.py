@@ -29,6 +29,9 @@ from ..scanner.duplicates import scan_duplicates
 from ..scanner.importer import execute_import, preview_import
 from ..scanner.safe_delete import safe_delete_original
 from .schemas import (
+    AiIndexStartRequest,
+    AiJobStatusResponse,
+    AiOverviewResponse,
     AlbumCreateRequest,
     AlbumItemsMutationResponse,
     AlbumItemsRequest,
@@ -45,6 +48,9 @@ from .schemas import (
     FacetCountResponse,
     FolderPickResponse,
     HealthResponse,
+    HybridSearchHitResponse,
+    HybridSearchRequest,
+    HybridSearchResponse,
     ImportExecuteRequest,
     ImportExecuteResponse,
     ImportPreviewRequest,
@@ -56,6 +62,7 @@ from .schemas import (
     MediaItemResponse,
     MediaListResponse,
     MediaPatchRequest,
+    ParsedChipResponse,
     SettingsPatchRequest,
     ShutdownResponse,
     SourceCreateRequest,
@@ -513,6 +520,7 @@ async def delete_original_file(
             detail=f"Safe deletion failed: {exc}",
         ) from exc
 
+    request.app.state.vector_store.remove_media(media_id)
     await request.app.state.event_hub.publish(
         "media.trashed",
         {"id": media_id, "mode": result.mode},
@@ -822,6 +830,84 @@ async def import_execute(
     )
     await request.app.state.event_hub.publish("import.completed", resp.model_dump(mode="json"))
     return resp
+
+
+# --- Milestone 3: Local AI Indexing & Hybrid Search ---
+
+
+@router.get("/ai/status", response_model=AiOverviewResponse, dependencies=[SessionAuth])
+def get_ai_status(request: Request) -> AiOverviewResponse:
+    overview = request.app.state.ai_manager.get_overview()
+    return AiOverviewResponse.model_validate(overview)
+
+
+@router.post("/ai/index", response_model=AiJobStatusResponse, dependencies=[SessionAuth])
+async def start_ai_indexing(
+    request: Request,
+    payload: AiIndexStartRequest | None = None,
+) -> AiJobStatusResponse:
+    mode = payload.mode if payload is not None else "embeddings"
+    snapshot = await request.app.state.ai_manager.start(mode=mode)
+    return AiJobStatusResponse.model_validate(snapshot.to_dict())
+
+
+@router.post("/ai/pause", response_model=AiJobStatusResponse, dependencies=[SessionAuth])
+async def pause_ai_indexing(request: Request) -> AiJobStatusResponse:
+    snapshot = await request.app.state.ai_manager.pause()
+    return AiJobStatusResponse.model_validate(snapshot.to_dict())
+
+
+@router.post("/ai/resume", response_model=AiJobStatusResponse, dependencies=[SessionAuth])
+async def resume_ai_indexing(request: Request) -> AiJobStatusResponse:
+    snapshot = await request.app.state.ai_manager.resume()
+    return AiJobStatusResponse.model_validate(snapshot.to_dict())
+
+
+@router.post("/ai/cancel", response_model=AiJobStatusResponse, dependencies=[SessionAuth])
+async def cancel_ai_indexing(request: Request) -> AiJobStatusResponse:
+    snapshot = await request.app.state.ai_manager.cancel()
+    return AiJobStatusResponse.model_validate(snapshot.to_dict())
+
+
+@router.post(
+    "/search/hybrid",
+    response_model=HybridSearchResponse,
+    dependencies=[SessionAuth],
+)
+async def hybrid_search(
+    payload: HybridSearchRequest,
+    request: Request,
+) -> HybridSearchResponse:
+    result = await asyncio.to_thread(
+        request.app.state.hybrid_search.search,
+        payload.query,
+        limit=payload.limit,
+        disabled_kinds=set(payload.disabled_kinds),
+    )
+    return HybridSearchResponse(
+        raw_query=result.parsed.raw_query,
+        visual_query=result.parsed.visual_query,
+        chips=[
+            ParsedChipResponse(kind=c.kind, label=c.label, value=c.value)
+            for c in result.parsed.chips
+        ],
+        hits=[
+            HybridSearchHitResponse(
+                media=_to_media_item_response(h.media),
+                score=h.score,
+                vector_similarity=h.vector_similarity,
+                fts_matched=h.fts_matched,
+                match_reasons=h.match_reasons,
+            )
+            for h in result.hits
+        ],
+        total=result.total,
+        used_vector_search=result.used_vector_search,
+        used_fts_search=result.used_fts_search,
+        model_ready=result.model_ready,
+        indexed_vectors=result.indexed_vectors,
+        latency_ms=result.latency_ms,
+    )
 
 
 # --- System Helpers ---

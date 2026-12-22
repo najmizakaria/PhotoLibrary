@@ -1,0 +1,501 @@
+"""VRAM-safe resumable background worker for SigLIP 2 embeddings and RapidOCR."""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Literal
+
+from ..ai.ocr import LocalOcrEngine
+from ..ai.runtime import detect_hardware, is_running_on_battery, set_background_thread_priority
+from ..ai.siglip2 import Siglip2Embedder
+from ..ai.vector_store import VectorStore
+from ..config import UserSettings
+from ..db.connection import DatabaseManager
+from ..db.repository import CatalogRepository
+from ..events import EventHub
+
+AiJobMode = Literal["embeddings", "ocr", "all"]
+AiJobState = Literal[
+    "idle",
+    "downloading",
+    "running",
+    "paused",
+    "paused_battery",
+    "cancelling",
+    "completed",
+    "failed",
+]
+
+
+def _utc_now() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+@dataclass
+class AiJobStats:
+    stage: str = "idle"
+    provider_used: str = "unloaded"
+    total_pending: int = 0
+    processed: int = 0
+    embedded: int = 0
+    ocr_processed: int = 0
+    ocr_text_found: int = 0
+    errors_count: int = 0
+    recent_errors: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "stage": self.stage,
+            "provider_used": self.provider_used,
+            "total_pending": self.total_pending,
+            "processed": self.processed,
+            "embedded": self.embedded,
+            "ocr_processed": self.ocr_processed,
+            "ocr_text_found": self.ocr_text_found,
+            "errors_count": self.errors_count,
+            "recent_errors": list(self.recent_errors),
+        }
+
+
+@dataclass
+class AiJobSnapshot:
+    state: AiJobState
+    mode: AiJobMode | None
+    started_at: str | None
+    finished_at: str | None
+    last_error: str | None
+    stats: dict[str, object]
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "state": self.state,
+            "mode": self.mode,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+            "last_error": self.last_error,
+            "stats": self.stats,
+        }
+
+
+class AiJobManager:
+    """Runs local AI stages one model in VRAM at a time with checkpointing & battery guard."""
+
+    def __init__(
+        self,
+        *,
+        db: DatabaseManager,
+        repository: CatalogRepository,
+        thumbnails_dir: Path,
+        vector_store: VectorStore,
+        embedder: Siglip2Embedder,
+        ocr_engine: LocalOcrEngine,
+        event_hub: EventHub,
+        get_settings: Callable[[], UserSettings],
+    ) -> None:
+        self._db = db
+        self._repository = repository
+        self._thumbnails_dir = thumbnails_dir
+        self._vector_store = vector_store
+        self._embedder = embedder
+        self._ocr_engine = ocr_engine
+        self._event_hub = event_hub
+        self._get_settings = get_settings
+
+        self._task: asyncio.Task[None] | None = None
+        self._pause_event = threading.Event()
+        self._cancel_event = threading.Event()
+        self._snapshot = AiJobSnapshot(
+            state="idle",
+            mode=None,
+            started_at=None,
+            finished_at=None,
+            last_error=None,
+            stats=AiJobStats().to_dict(),
+        )
+
+    @property
+    def is_active(self) -> bool:
+        return self._task is not None and not self._task.done()
+
+    def get_snapshot(self) -> AiJobSnapshot:
+        return self._snapshot
+
+    def get_overview(self) -> dict[str, object]:
+        hw = detect_hardware()
+        with self._db.connection() as conn:
+            total_photos = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) FROM media_items
+                    WHERE media_type = 'photo' AND availability IN ('available', 'offline');
+                    """
+                ).fetchone()[0]
+            )
+            embedded_photos = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) FROM media_pipeline_state p
+                    JOIN media_items m ON m.id = p.media_id
+                    WHERE m.media_type = 'photo'
+                      AND m.availability IN ('available', 'offline')
+                      AND p.embed_state = 'done';
+                    """
+                ).fetchone()[0]
+            )
+            ocr_photos = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) FROM media_pipeline_state p
+                    JOIN media_items m ON m.id = p.media_id
+                    WHERE m.media_type = 'photo'
+                      AND m.availability IN ('available', 'offline')
+                      AND p.ocr_state = 'done';
+                    """
+                ).fetchone()[0]
+            )
+
+        return {
+            "accelerator_label": hw.accelerator_label,
+            "gpu_accelerated": hw.gpu_accelerated,
+            "available_providers": hw.available_providers,
+            "model_version": self._embedder.model_version,
+            "model_downloaded": self._embedder.is_downloaded(),
+            "on_battery": is_running_on_battery(),
+            "total_photos": total_photos,
+            "embedded_photos": embedded_photos,
+            "ocr_photos": ocr_photos,
+            "indexed_vectors": self._vector_store.count(),
+            "job": self._snapshot.to_dict(),
+        }
+
+    async def start(self, mode: AiJobMode = "embeddings") -> AiJobSnapshot:
+        if self.is_active:
+            return self._snapshot
+
+        self._pause_event.clear()
+        self._cancel_event.clear()
+        self._snapshot = AiJobSnapshot(
+            state="running",
+            mode=mode,
+            started_at=_utc_now(),
+            finished_at=None,
+            last_error=None,
+            stats=AiJobStats(stage=mode).to_dict(),
+        )
+        await self._event_hub.publish("ai.started", self._snapshot.to_dict())
+
+        loop = asyncio.get_running_loop()
+
+        def _publish(event_type: str, stats: AiJobStats, state: AiJobState | None = None) -> None:
+            if state is not None:
+                self._snapshot.state = state
+            self._snapshot.stats = stats.to_dict()
+            payload = self._snapshot.to_dict()
+
+            def _fire(etype: str = event_type, data: dict[str, object] = payload) -> None:
+                asyncio.create_task(self._event_hub.publish(etype, data))
+
+            loop.call_soon_threadsafe(_fire)
+
+        async def _runner() -> None:
+            stats = AiJobStats(stage=mode)
+            try:
+                await asyncio.to_thread(self._run_pipeline_sync, mode, stats, _publish)
+                self._snapshot.stats = stats.to_dict()
+                self._snapshot.finished_at = _utc_now()
+                self._snapshot.state = "idle" if self._cancel_event.is_set() else "completed"
+                await self._event_hub.publish("ai.completed", self._snapshot.to_dict())
+            except Exception as exc:
+                self._snapshot.finished_at = _utc_now()
+                self._snapshot.state = "failed"
+                self._snapshot.last_error = str(exc)
+                await self._event_hub.publish("ai.failed", self._snapshot.to_dict())
+            finally:
+                # Guarantee GPU VRAM & OCR RAM are released after every job
+                self._embedder.unload_vision()
+                self._ocr_engine.unload()
+
+        self._task = asyncio.create_task(_runner())
+        return self._snapshot
+
+    def _check_control(
+        self,
+        stats: AiJobStats,
+        publish: Callable[[str, AiJobStats, AiJobState | None], None],
+    ) -> bool:
+        notified_battery = False
+        while True:
+            if self._cancel_event.is_set():
+                return True
+
+            settings = self._get_settings()
+            on_battery_pause = settings.pause_on_battery and is_running_on_battery()
+            if on_battery_pause:
+                if not notified_battery:
+                    notified_battery = True
+                    publish("ai.paused", stats, "paused_battery")
+                time.sleep(1.0)
+                continue
+            elif notified_battery:
+                notified_battery = False
+                publish("ai.resumed", stats, "running")
+
+            if self._pause_event.is_set():
+                time.sleep(0.15)
+                continue
+
+            return False
+
+    def _resolve_photo_image_path(self, row: dict[str, object]) -> Path | None:
+        """Prefer cached `_md.webp` (fast & offline-safe), else `_sm.webp` or original."""
+        for col in ("thumb_md_relpath", "thumb_sm_relpath"):
+            rel = row.get(col)
+            if rel:
+                candidate = self._thumbnails_dir / str(rel)
+                if candidate.is_file():
+                    return candidate
+        ref = self._repository.get_media_file_ref(str(row["id"]))
+        if ref is not None:
+            return self._repository.resolve_original_path(ref)
+        return None
+
+    def _run_pipeline_sync(
+        self,
+        mode: AiJobMode,
+        stats: AiJobStats,
+        publish: Callable[[str, AiJobStats, AiJobState | None], None],
+    ) -> None:
+        set_background_thread_priority()
+        settings = self._get_settings()
+        self._embedder.set_max_cpu_threads(settings.max_worker_threads)
+        self._ocr_engine.set_max_cpu_threads(settings.max_worker_threads)
+
+        if mode in ("embeddings", "all"):
+            self._run_embeddings_stage(stats, publish)
+            # Strict one-model-in-VRAM discipline before starting OCR
+            self._embedder.unload_vision()
+
+        if self._cancel_event.is_set():
+            return
+
+        if mode in ("ocr", "all"):
+            self._run_ocr_stage(stats, publish)
+            self._ocr_engine.unload()
+
+    def _run_embeddings_stage(
+        self,
+        stats: AiJobStats,
+        publish: Callable[[str, AiJobStats, AiJobState | None], None],
+    ) -> None:
+        stats.stage = "embeddings"
+        if not self._embedder.is_downloaded():
+            publish("ai.downloading", stats, "downloading")
+            self._embedder.ensure_downloaded()
+            publish("ai.progress", stats, "running")
+
+        with self._db.connection() as conn:
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT m.id, m.file_name, m.thumb_md_relpath, m.thumb_sm_relpath
+                    FROM media_items m
+                    JOIN media_pipeline_state p ON p.media_id = m.id
+                    WHERE m.media_type = 'photo'
+                      AND m.availability IN ('available', 'offline')
+                      AND (p.embed_state IN ('pending', 'failed')
+                           OR p.embed_model_ver IS NULL
+                           OR p.embed_model_ver != ?)
+                    ORDER BY m.captured_at_utc DESC;
+                    """,
+                    (self._embedder.model_version,),
+                ).fetchall()
+            ]
+
+        stats.total_pending = len(rows)
+        publish("ai.progress", stats, "running")
+        if not rows:
+            return
+
+        settings = self._get_settings()
+        batch_size = 4 if settings.resource_profile == "quiet" else (
+            12 if settings.resource_profile == "turbo" else 8
+        )
+
+        for start_idx in range(0, len(rows), batch_size):
+            if self._check_control(stats, publish):
+                return
+
+            chunk = rows[start_idx : start_idx + batch_size]
+            valid_ids: list[str] = []
+            valid_paths: list[Path] = []
+            for row in chunk:
+                img_path = self._resolve_photo_image_path(row)
+                if img_path is not None:
+                    valid_ids.append(str(row["id"]))
+                    valid_paths.append(img_path)
+                else:
+                    stats.processed += 1
+
+            if not valid_paths:
+                publish("ai.progress", stats, None)
+                continue
+
+            try:
+                vectors = self._embedder.embed_images(valid_paths)
+                stats.provider_used = self._embedder.vision_provider_used
+                self._vector_store.upsert_embeddings(
+                    list(zip(valid_ids, vectors, strict=True)),
+                    model_ver=self._embedder.model_version,
+                )
+                stats.embedded += len(valid_ids)
+                stats.processed += len(valid_ids)
+            except Exception as exc:
+                stats.errors_count += len(valid_ids)
+                stats.processed += len(valid_ids)
+                stats.recent_errors.append(f"Embedding batch error: {exc}")
+                if len(stats.recent_errors) > 30:
+                    stats.recent_errors.pop(0)
+                now = _utc_now()
+                with self._db.transaction() as conn:
+                    conn.executemany(
+                        """
+                        UPDATE media_pipeline_state
+                        SET embed_state = 'failed', last_error = ?, updated_at = ?
+                        WHERE media_id = ?;
+                        """,
+                        [(str(exc), now, mid) for mid in valid_ids],
+                    )
+
+            publish("ai.progress", stats, None)
+            # Cooperative laptop cooling breather in Quiet / Balanced profiles
+            cur_profile = self._get_settings().resource_profile
+            if cur_profile == "quiet":
+                time.sleep(0.12)
+            elif cur_profile == "balanced":
+                time.sleep(0.025)
+
+    def _run_ocr_stage(
+        self,
+        stats: AiJobStats,
+        publish: Callable[[str, AiJobStats, AiJobState | None], None],
+    ) -> None:
+        stats.stage = "ocr"
+        with self._db.connection() as conn:
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT m.id, m.file_name, m.thumb_md_relpath, m.thumb_sm_relpath
+                    FROM media_items m
+                    JOIN media_pipeline_state p ON p.media_id = m.id
+                    WHERE m.media_type = 'photo'
+                      AND m.availability IN ('available', 'offline')
+                      AND p.ocr_state IN ('pending', 'failed')
+                    ORDER BY m.captured_at_utc DESC;
+                    """
+                ).fetchall()
+            ]
+
+        stats.total_pending = len(rows)
+        stats.processed = 0
+        publish("ai.progress", stats, "running")
+        if not rows:
+            return
+
+        for row in rows:
+            if self._check_control(stats, publish):
+                return
+
+            mid = str(row["id"])
+            img_path = self._resolve_photo_image_path(row)
+            now = _utc_now()
+            if img_path is None:
+                stats.processed += 1
+                continue
+
+            try:
+                extracted = self._ocr_engine.extract_text(img_path)
+                stats.provider_used = self._ocr_engine.provider_used
+                with self._db.transaction() as conn:
+                    conn.execute(
+                        "UPDATE media_items SET ocr_text = ?, updated_at = ? WHERE id = ?;",
+                        (extracted or None, now, mid),
+                    )
+                    conn.execute(
+                        "UPDATE media_fts SET ocr_text = ? WHERE media_id = ?;",
+                        (extracted, mid),
+                    )
+                    conn.execute(
+                        """
+                        UPDATE media_pipeline_state
+                        SET ocr_state = 'done', updated_at = ?
+                        WHERE media_id = ?;
+                        """,
+                        (now, mid),
+                    )
+                stats.ocr_processed += 1
+                if extracted:
+                    stats.ocr_text_found += 1
+            except Exception as exc:
+                stats.errors_count += 1
+                stats.recent_errors.append(f"{row['file_name']}: {exc}")
+                if len(stats.recent_errors) > 30:
+                    stats.recent_errors.pop(0)
+                with self._db.transaction() as conn:
+                    conn.execute(
+                        """
+                        UPDATE media_pipeline_state
+                        SET ocr_state = 'failed', last_error = ?, updated_at = ?
+                        WHERE media_id = ?;
+                        """,
+                        (str(exc), now, mid),
+                    )
+            finally:
+                stats.processed += 1
+                if stats.processed % 5 == 0 or stats.processed == stats.total_pending:
+                    publish("ai.progress", stats, None)
+                cur_profile = self._get_settings().resource_profile
+                if cur_profile == "quiet":
+                    time.sleep(0.12)
+                elif cur_profile == "balanced":
+                    time.sleep(0.03)
+
+    async def pause(self) -> AiJobSnapshot:
+        if self.is_active and not self._pause_event.is_set():
+            self._pause_event.set()
+            self._snapshot.state = "paused"
+            await self._event_hub.publish("ai.paused", self._snapshot.to_dict())
+        return self._snapshot
+
+    async def resume(self) -> AiJobSnapshot:
+        if self.is_active and self._pause_event.is_set():
+            self._pause_event.clear()
+            self._snapshot.state = "running"
+            await self._event_hub.publish("ai.resumed", self._snapshot.to_dict())
+        return self._snapshot
+
+    async def cancel(self) -> AiJobSnapshot:
+        if self.is_active:
+            self._cancel_event.set()
+            self._pause_event.clear()
+            self._snapshot.state = "cancelling"
+            await self._event_hub.publish("ai.cancelling", self._snapshot.to_dict())
+        return self._snapshot
+
+    async def shutdown(self) -> None:
+        if self._task is not None and not self._task.done():
+            self._cancel_event.set()
+            self._pause_event.clear()
+            try:
+                await asyncio.wait_for(self._task, timeout=5.0)
+            except TimeoutError:
+                self._task.cancel()
+        self._embedder.unload_all()
+        self._ocr_engine.unload()

@@ -1,0 +1,445 @@
+import { useCallback, useEffect, useState, type FormEvent } from "react";
+import {
+  BatteryWarning,
+  Cpu,
+  FileText,
+  Film,
+  Image as ImageIcon,
+  Pause,
+  Play,
+  RefreshCw,
+  Search,
+  Sparkles,
+  X,
+} from "lucide-react";
+import { engineApi, mediaThumbUrl } from "../api/client";
+import type {
+  AiJobMode,
+  AiOverview,
+  Album,
+  HybridSearchResponse,
+  SafeDeleteMode,
+} from "../api/types";
+import { LightboxModal } from "./LightboxModal";
+
+interface SearchViewProps {
+  aiOverview: AiOverview | null;
+  albums: Album[];
+  safeDeleteMode: SafeDeleteMode;
+  onStartAi: (mode: AiJobMode) => void;
+  onPauseAi: () => void;
+  onResumeAi: () => void;
+  onCancelAi: () => void;
+  onRefreshAi: () => void;
+  onLibraryChanged: () => void;
+}
+
+const EXAMPLE_QUERIES = [
+  "sunset at the beach",
+  "photos from Terengganu",
+  "receipt",
+  "favorite photos",
+  "videos",
+  "food on a table",
+];
+
+export function SearchView({
+  aiOverview,
+  albums,
+  safeDeleteMode,
+  onStartAi,
+  onPauseAi,
+  onResumeAi,
+  onCancelAi,
+  onRefreshAi,
+  onLibraryChanged,
+}: SearchViewProps) {
+  const [queryInput, setQueryInput] = useState("");
+  const [activeQuery, setActiveQuery] = useState("");
+  const [disabledKinds, setDisabledKinds] = useState<string[]>([]);
+  const [result, setResult] = useState<HybridSearchResponse | null>(null);
+  const [searching, setSearching] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
+
+  const runSearch = useCallback(async (q: string, disabled: string[]) => {
+    const trimmed = q.trim();
+    if (!trimmed) {
+      setResult(null);
+      setActiveQuery("");
+      return;
+    }
+    setSearching(true);
+    setError(null);
+    setActiveQuery(trimmed);
+    try {
+      const res = await engineApi.hybridSearch({
+        query: trimmed,
+        limit: 80,
+        disabled_kinds: disabled,
+      });
+      setResult(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSearching(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    onRefreshAi();
+  }, [onRefreshAi]);
+
+  const handleSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    setDisabledKinds([]);
+    void runSearch(queryInput, []);
+  };
+
+  const handleExample = (q: string) => {
+    setQueryInput(q);
+    setDisabledKinds([]);
+    void runSearch(q, []);
+  };
+
+  const handleDismissChip = (kind: string) => {
+    const next = [...disabledKinds, kind];
+    setDisabledKinds(next);
+    void runSearch(activeQuery, next);
+  };
+
+  const handleResetChips = () => {
+    setDisabledKinds([]);
+    void runSearch(activeQuery, []);
+  };
+
+  const job = aiOverview?.job;
+  const isAiRunning =
+    job?.state === "running" ||
+    job?.state === "downloading" ||
+    job?.state === "paused" ||
+    job?.state === "paused_battery" ||
+    job?.state === "cancelling";
+
+  const pct =
+    job && job.stats.total_pending > 0
+      ? Math.min(100, Math.round((job.stats.processed / job.stats.total_pending) * 100))
+      : 0;
+
+  return (
+    <div className="page-container">
+      <header className="page-header">
+        <div>
+          <h1 className="page-title">Hybrid AI Search</h1>
+          <p className="page-subtitle">
+            Search naturally in English or Bahasa Melayu by scene, object, date, location, source,
+            or text inside screenshots & receipts—100% locally on your PC.
+          </p>
+        </div>
+      </header>
+
+      <section className="card search-hero-card">
+        <form className="search-hero-form" onSubmit={handleSubmit}>
+          <div className="gallery-search-wrap">
+            <Search size={18} className="gallery-search-icon" aria-hidden="true" />
+            <input
+              type="search"
+              className="input search-hero-input"
+              placeholder='Try "sunset at the beach in Terengganu December 2025" or "receipt"...'
+              value={queryInput}
+              onChange={(e) => setQueryInput(e.target.value)}
+              aria-label="Natural language photo search"
+            />
+          </div>
+          <button
+            type="submit"
+            className="btn btn-primary"
+            disabled={searching || !queryInput.trim()}
+          >
+            <Sparkles size={16} aria-hidden="true" />
+            {searching ? "Searching..." : "Search"}
+          </button>
+        </form>
+
+        <div className="example-queries">
+          <span className="example-label">Try:</span>
+          {EXAMPLE_QUERIES.map((example) => (
+            <button
+              key={example}
+              type="button"
+              className="chip"
+              onClick={() => handleExample(example)}
+            >
+              {example}
+            </button>
+          ))}
+        </div>
+
+        {result && (result.chips.length > 0 || disabledKinds.length > 0) && (
+          <div className="parsed-chips-row">
+            <span className="example-label">Understood:</span>
+            {result.chips.map((chip) => (
+              <span key={`${chip.kind}-${chip.value}`} className="parsed-chip">
+                {chip.label}
+                {chip.kind !== "visual" && (
+                  <button
+                    type="button"
+                    className="parsed-chip-dismiss"
+                    onClick={() => handleDismissChip(chip.kind)}
+                    aria-label={`Remove ${chip.label} filter`}
+                  >
+                    <X size={12} />
+                  </button>
+                )}
+              </span>
+            ))}
+            {disabledKinds.length > 0 && (
+              <button type="button" className="btn btn-sm" onClick={handleResetChips}>
+                Reset filters
+              </button>
+            )}
+          </div>
+        )}
+      </section>
+
+      {aiOverview && (
+        <section className="card ai-control-card" aria-labelledby="ai-index-heading">
+          <div className="ai-control-header">
+            <div>
+              <h2 id="ai-index-heading" className="card-title">
+                Local AI Index (SigLIP 2 Base + RapidOCR)
+              </h2>
+              <div className="ai-hw-meta">
+                <span className={`pill ${aiOverview.gpu_accelerated ? "pill-online" : "pill-offline"}`}>
+                  <Cpu size={12} aria-hidden="true" />
+                  {aiOverview.accelerator_label}
+                </span>
+                <span>
+                  Visual AI:{" "}
+                  <strong>
+                    {aiOverview.embedded_photos.toLocaleString()} /{" "}
+                    {aiOverview.total_photos.toLocaleString()}
+                  </strong>{" "}
+                  photos
+                </span>
+                <span>
+                  OCR Text:{" "}
+                  <strong>
+                    {aiOverview.ocr_photos.toLocaleString()} /{" "}
+                    {aiOverview.total_photos.toLocaleString()}
+                  </strong>{" "}
+                  photos
+                </span>
+                {aiOverview.on_battery && (
+                  <span className="pill pill-offline">
+                    <BatteryWarning size={12} aria-hidden="true" />
+                    On Battery
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div className="ai-control-buttons">
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                disabled={isAiRunning || aiOverview.total_photos === 0}
+                onClick={() => onStartAi("embeddings")}
+                title={
+                  aiOverview.model_downloaded
+                    ? "Embed pending photos locally via SigLIP 2 ONNX"
+                    : "Downloads SigLIP 2 ONNX (~480 MB once) then indexes photos offline"
+                }
+              >
+                <Sparkles size={14} aria-hidden="true" />
+                {aiOverview.model_downloaded ? "Index Visual AI" : "Download & Index Visual AI"}
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={isAiRunning || aiOverview.total_photos === 0}
+                onClick={() => onStartAi("ocr")}
+              >
+                <FileText size={14} aria-hidden="true" />
+                Run Local OCR
+              </button>
+            </div>
+          </div>
+
+          {!aiOverview.model_downloaded && !isAiRunning && (
+            <p className="card-subtitle" style={{ marginTop: 8 }}>
+              First-time visual indexing downloads <strong>SigLIP 2 Base ONNX (~480 MB)</strong>{" "}
+              into your local AppData folder. After that, search & indexing run 100% offline with
+              one model in VRAM at a time.
+            </p>
+          )}
+
+          {job && (isAiRunning || job.state === "failed" || job.state === "completed") && (
+            <div className="ai-job-status">
+              <div className="sync-bar-top">
+                <div className="sync-bar-status">
+                  {isAiRunning && (
+                    <RefreshCw
+                      size={15}
+                      className={job.state === "running" || job.state === "downloading" ? "spin" : ""}
+                      aria-hidden="true"
+                    />
+                  )}
+                  <div>
+                    <div className="sync-bar-title">
+                      {job.state === "downloading" &&
+                        "Downloading SigLIP 2 Base ONNX model (~480 MB, one-time)..."}
+                      {job.state === "running" &&
+                        `Running ${job.stats.stage === "ocr" ? "Local OCR" : "Visual AI Embeddings"} (${job.stats.processed}/${job.stats.total_pending})...`}
+                      {job.state === "paused" &&
+                        `AI indexing paused (${job.stats.processed}/${job.stats.total_pending})`}
+                      {job.state === "paused_battery" &&
+                        "AI indexing auto-paused on battery power (plug in or change Settings to resume)"}
+                      {job.state === "cancelling" && "Stopping AI job & releasing VRAM..."}
+                      {job.state === "completed" &&
+                        `AI job finished — ${job.stats.embedded} embedded, ${job.stats.ocr_processed} OCR scanned (${job.stats.ocr_text_found} with text)`}
+                      {job.state === "failed" && `AI job failed: ${job.last_error ?? "Unknown error"}`}
+                    </div>
+                    {job.stats.provider_used && job.stats.provider_used !== "unloaded" && (
+                      <div className="sync-bar-meta">
+                        Active provider: {job.stats.provider_used}
+                        {job.stats.errors_count > 0 ? ` • Errors: ${job.stats.errors_count}` : ""}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                <div className="sync-bar-actions">
+                  {job.state === "running" && (
+                    <button type="button" className="btn btn-sm" onClick={onPauseAi}>
+                      <Pause size={14} /> Pause
+                    </button>
+                  )}
+                  {job.state === "paused" && (
+                    <button type="button" className="btn btn-sm btn-primary" onClick={onResumeAi}>
+                      <Play size={14} /> Resume
+                    </button>
+                  )}
+                  {isAiRunning && (
+                    <button type="button" className="btn btn-sm" onClick={onCancelAi}>
+                      <X size={14} /> Cancel
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {isAiRunning && (
+                <div className="sync-progress-track">
+                  <div
+                    className="sync-progress-fill"
+                    style={{
+                      width: job.state === "downloading" ? "35%" : `${Math.max(4, pct)}%`,
+                    }}
+                  />
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+      )}
+
+      {error && <div className="banner banner-error">{error}</div>}
+
+      {result && (
+        <section aria-label="Search results">
+          <div className="search-results-meta">
+            <strong>{result.total.toLocaleString()} result(s)</strong>
+            <span>
+              {result.latency_ms} ms •{" "}
+              {result.used_vector_search && result.used_fts_search
+                ? "Hybrid Visual + Text/OCR (RRF)"
+                : result.used_vector_search
+                  ? "Visual Semantic Search"
+                  : result.used_fts_search
+                    ? "Text / Location / OCR Search"
+                    : "Structured Metadata Search"}
+            </span>
+          </div>
+
+          {result.visual_query && !result.used_vector_search && result.total === 0 && (
+            <div className="banner banner-info" style={{ marginBottom: 14 }}>
+              <Sparkles size={17} style={{ flexShrink: 0 }} aria-hidden="true" />
+              <span>
+                Visual AI search is not indexed yet for your photos. Click{" "}
+                <strong>Index Visual AI</strong> above to search by visual concepts like{" "}
+                <em>"{result.visual_query}"</em>.
+              </span>
+            </div>
+          )}
+
+          {result.hits.length === 0 ? (
+            <div className="card empty-state">
+              <Search size={30} aria-hidden="true" />
+              <strong>No matching photos found for "{result.raw_query}".</strong>
+              <span>Try broader terms, dismiss a filter chip, or run Visual AI / OCR indexing.</span>
+            </div>
+          ) : (
+            <div className="photo-grid">
+              {result.hits.map((hit, idx) => {
+                const item = hit.media;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className="photo-tile search-result-tile"
+                    onClick={() => setLightboxIndex(idx)}
+                    style={
+                      item.thumbhash
+                        ? {
+                            backgroundImage: `url(${item.thumbhash})`,
+                            backgroundSize: "cover",
+                            backgroundPosition: "center",
+                          }
+                        : undefined
+                    }
+                  >
+                    {item.has_thumb_sm ? (
+                      <img
+                        src={mediaThumbUrl(item.id, "sm")}
+                        alt={item.file_name}
+                        loading="lazy"
+                        decoding="async"
+                      />
+                    ) : (
+                      <div className="photo-tile-fallback">
+                        {item.media_type === "video" ? <Film size={26} /> : <ImageIcon size={26} />}
+                        <span>{item.file_name}</span>
+                      </div>
+                    )}
+                    <div className="search-match-badges">
+                      {hit.match_reasons.slice(0, 2).map((reason) => (
+                        <span key={reason} className="search-match-badge">
+                          {reason}
+                        </span>
+                      ))}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
+      {lightboxIndex !== null && result && result.hits[lightboxIndex] && (
+        <LightboxModal
+          items={result.hits.map((h) => h.media)}
+          index={lightboxIndex}
+          albums={albums}
+          safeDeleteMode={safeDeleteMode}
+          onClose={() => setLightboxIndex(null)}
+          onNavigate={(nextIdx) => setLightboxIndex(nextIdx)}
+          onMediaChanged={() => {
+            onLibraryChanged();
+            void runSearch(activeQuery, disabledKinds);
+          }}
+        />
+      )}
+    </div>
+  );
+}

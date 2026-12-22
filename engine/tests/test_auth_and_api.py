@@ -8,6 +8,8 @@ import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
+from photolibrary_engine.db import CURRENT_SCHEMA_VERSION
+
 
 def test_http_routes_reject_missing_or_wrong_bearer_token(client: TestClient) -> None:
     assert client.get("/api/v1/health").status_code == 401
@@ -27,7 +29,7 @@ def test_health_and_status_endpoints(
     assert health_resp.status_code == 200
     health = health_resp.json()
     assert health["status"] == "ok"
-    assert health["schema_version"] == 1
+    assert health["schema_version"] == CURRENT_SCHEMA_VERSION
     assert health["journal_mode"].lower() == "wal"
 
     status_resp = client.get("/api/v1/status", headers=auth_headers)
@@ -124,7 +126,7 @@ def test_websocket_auth_and_ping_pong(
     with client.websocket_connect(f"/api/v1/events?token={session_token}") as ws:
         hello = ws.receive_json()
         assert hello["type"] == "engine.connected"
-        assert hello["payload"]["schema_version"] == 1
+        assert hello["payload"]["schema_version"] == CURRENT_SCHEMA_VERSION
 
         ws.send_text("ping")
         pong = ws.receive_json()

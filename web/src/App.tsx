@@ -15,6 +15,9 @@ import {
 } from "lucide-react";
 import { engineApi } from "./api/client";
 import type {
+  AiJobMode,
+  AiJobStatus,
+  AiOverview,
   Album,
   AlbumType,
   EngineStatus,
@@ -29,10 +32,11 @@ import { AlbumsView } from "./components/AlbumsView";
 import { DuplicatesView } from "./components/DuplicatesView";
 import { OverviewView } from "./components/OverviewView";
 import { PhotosView } from "./components/PhotosView";
+import { SearchView } from "./components/SearchView";
 import { SettingsView } from "./components/SettingsView";
 import { SourcesView } from "./components/SourcesView";
 
-type TabId = "photos" | "albums" | "duplicates" | "sources" | "overview" | "settings";
+type TabId = "photos" | "search" | "albums" | "duplicates" | "sources" | "overview" | "settings";
 
 const EMPTY_SYNC: SyncStatus = {
   state: "idle",
@@ -71,6 +75,7 @@ export function App() {
   const [sources, setSources] = useState<MediaSource[]>([]);
   const [albums, setAlbums] = useState<Album[]>([]);
   const [facets, setFacets] = useState<LibraryFacets | null>(null);
+  const [aiOverview, setAiOverview] = useState<AiOverview | null>(null);
   const [activeAlbum, setActiveAlbum] = useState<Album | null>(null);
   const [sync, setSync] = useState<SyncStatus>(EMPTY_SYNC);
   const [refreshSignal, setRefreshSignal] = useState(0);
@@ -92,23 +97,33 @@ export function App() {
   const loadAll = useCallback(async () => {
     setBusy(true);
     try {
-      const [nextStatus, nextSources, nextAlbums, nextFacets] = await Promise.all([
+      const [nextStatus, nextSources, nextAlbums, nextFacets, nextAi] = await Promise.all([
         engineApi.getStatus(),
         engineApi.listSources(),
         engineApi.listAlbums(),
         engineApi.getFacets(),
+        engineApi.getAiStatus(),
       ]);
       setStatus(nextStatus);
       setSync(nextStatus.sync);
       setSources(nextSources);
       setAlbums(nextAlbums);
       setFacets(nextFacets);
+      setAiOverview(nextAi);
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setLoading(false);
       setBusy(false);
+    }
+  }, []);
+
+  const refreshAi = useCallback(async () => {
+    try {
+      setAiOverview(await engineApi.getAiStatus());
+    } catch {
+      // Ignore transient refresh failure
     }
   }, []);
 
@@ -128,12 +143,20 @@ export function App() {
             void loadAll();
             setRefreshSignal((prev) => prev + 1);
           }
+        } else if (event.type.startsWith("ai.")) {
+          const nextJob = event.payload as unknown as AiJobStatus;
+          if (nextJob && nextJob.state) {
+            setAiOverview((prev) => (prev ? { ...prev, job: nextJob } : prev));
+          }
+          if (event.type === "ai.completed" || event.type === "ai.failed") {
+            void refreshAi();
+          }
         }
       },
       (connected) => setWsConnected(connected),
     );
     return disconnect;
-  }, [loadAll]);
+  }, [loadAll, refreshAi]);
 
   const handleTabChange = (next: TabId) => {
     setTab(next);
@@ -161,6 +184,23 @@ export function App() {
   const handlePauseSync = async () => setSync(await engineApi.pauseSync());
   const handleResumeSync = async () => setSync(await engineApi.resumeSync());
   const handleCancelSync = async () => setSync(await engineApi.cancelSync());
+
+  const handleStartAi = async (mode: AiJobMode) => {
+    const job = await engineApi.startAiIndexing(mode);
+    setAiOverview((prev) => (prev ? { ...prev, job } : prev));
+  };
+  const handlePauseAi = async () => {
+    const job = await engineApi.pauseAiIndexing();
+    setAiOverview((prev) => (prev ? { ...prev, job } : prev));
+  };
+  const handleResumeAi = async () => {
+    const job = await engineApi.resumeAiIndexing();
+    setAiOverview((prev) => (prev ? { ...prev, job } : prev));
+  };
+  const handleCancelAi = async () => {
+    const job = await engineApi.cancelAiIndexing();
+    setAiOverview((prev) => (prev ? { ...prev, job } : prev));
+  };
 
   const handleRegisterSource = async (input: {
     name: string;
@@ -326,6 +366,18 @@ export function App() {
           <button
             type="button"
             className="nav-button"
+            aria-current={tab === "search" ? "page" : undefined}
+            onClick={() => handleTabChange("search")}
+          >
+            <Search size={18} aria-hidden="true" />
+            AI Search
+            {aiOverview && aiOverview.indexed_vectors > 0 && (
+              <span className="nav-pill">{aiOverview.indexed_vectors.toLocaleString()}</span>
+            )}
+          </button>
+          <button
+            type="button"
+            className="nav-button"
             aria-current={tab === "albums" || Boolean(activeAlbum) ? "page" : undefined}
             onClick={() => handleTabChange("albums")}
           >
@@ -377,11 +429,6 @@ export function App() {
 
         <nav className="nav-section" aria-label="Upcoming milestones">
           <div className="nav-section-label">Coming Next</div>
-          <button type="button" className="nav-button" disabled>
-            <Search size={18} aria-hidden="true" />
-            AI Search
-            <span className="nav-pill">M3</span>
-          </button>
           <button type="button" className="nav-button" disabled>
             <Users size={18} aria-hidden="true" />
             People
@@ -464,6 +511,19 @@ export function App() {
                   setActiveAlbum(null);
                   setTab("albums");
                 }}
+                onLibraryChanged={() => void loadAll()}
+              />
+            )}
+            {tab === "search" && (
+              <SearchView
+                aiOverview={aiOverview}
+                albums={albums}
+                safeDeleteMode={status.settings.safe_delete_mode}
+                onStartAi={(mode) => void handleStartAi(mode)}
+                onPauseAi={() => void handlePauseAi()}
+                onResumeAi={() => void handleResumeAi()}
+                onCancelAi={() => void handleCancelAi()}
+                onRefreshAi={() => void refreshAi()}
                 onLibraryChanged={() => void loadAll()}
               />
             )}
