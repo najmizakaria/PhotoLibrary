@@ -24,6 +24,7 @@ import type {
   MediaItem,
   MediaSource,
   MediaType,
+  Person,
   SafeDeleteMode,
   SyncStatus,
   TimelineBucket,
@@ -36,6 +37,7 @@ interface PhotosViewProps {
   albums: Album[];
   facets: LibraryFacets | null;
   activeAlbum: Album | null;
+  activePerson: Person | null;
   safeDeleteMode: SafeDeleteMode;
   sync: SyncStatus;
   refreshSignal: number;
@@ -45,6 +47,7 @@ interface PhotosViewProps {
   onCancelSync: () => void;
   onGoToSources: () => void;
   onExitAlbum: () => void;
+  onExitPerson: () => void;
   onLibraryChanged: () => void;
 }
 
@@ -82,6 +85,7 @@ export function PhotosView({
   albums,
   facets,
   activeAlbum,
+  activePerson,
   safeDeleteMode,
   sync,
   refreshSignal,
@@ -91,6 +95,7 @@ export function PhotosView({
   onCancelSync,
   onGoToSources,
   onExitAlbum,
+  onExitPerson,
   onLibraryChanged,
 }: PhotosViewProps) {
   const [items, setItems] = useState<MediaItem[]>([]);
@@ -136,11 +141,11 @@ export function PhotosView({
   }, [searchInput]);
 
   useEffect(() => {
-    // Reset selection when changing active album context
+    // Reset selection when changing active album or person context
     setSelectMode(false);
     setSelectedIds(new Set());
     setBatchMessage(null);
-  }, [activeAlbum?.id]);
+  }, [activeAlbum?.id, activePerson?.id]);
 
   const loadFirstPage = useCallback(async () => {
     setLoading(true);
@@ -156,6 +161,7 @@ export function PhotosView({
           favorites_only: favoritesOnly,
           show_hidden: showHidden,
           album_id: activeAlbum?.id ?? null,
+          person_id: activePerson?.id ?? null,
           geo_state: stateFilter || null,
           camera: cameraFilter || null,
         }),
@@ -178,6 +184,7 @@ export function PhotosView({
     }
   }, [
     activeAlbum?.id,
+    activePerson?.id,
     cameraFilter,
     debouncedSearch,
     favoritesOnly,
@@ -206,6 +213,7 @@ export function PhotosView({
         favorites_only: favoritesOnly,
         show_hidden: showHidden,
         album_id: activeAlbum?.id ?? null,
+        person_id: activePerson?.id ?? null,
         geo_state: stateFilter || null,
         camera: cameraFilter || null,
       });
@@ -217,6 +225,7 @@ export function PhotosView({
     }
   }, [
     activeAlbum?.id,
+    activePerson?.id,
     cameraFilter,
     debouncedSearch,
     favoritesOnly,
@@ -339,6 +348,22 @@ export function PhotosView({
   return (
     <div className="gallery-layout">
       <div className="gallery-main">
+        {activePerson && (
+          <div className="album-context-banner">
+            <button type="button" className="btn btn-sm" onClick={onExitPerson}>
+              <ArrowLeft size={14} aria-hidden="true" />
+              All People
+            </button>
+            <div>
+              <strong>{activePerson.display_name || "Unnamed Person"}</strong>{" "}
+              {activePerson.is_self && <span className="nav-pill">ME</span>}
+              <span className="card-subtitle" style={{ marginLeft: 10 }}>
+                {total.toLocaleString()} photo(s)
+              </span>
+            </div>
+          </div>
+        )}
+
         {activeAlbum && (
           <div className="album-context-banner">
             <button type="button" className="btn btn-sm" onClick={onExitAlbum}>
@@ -617,16 +642,16 @@ export function PhotosView({
           <div className="card empty-state">
             <Sparkles size={34} aria-hidden="true" />
             <h2 className="card-title" style={{ margin: 0 }}>
-              {hasAnyFilter || activeAlbum
+              {hasAnyFilter || activeAlbum || activePerson
                 ? "No matching photos or videos"
                 : "Ready to Sync Your Sources"}
             </h2>
             <p className="card-subtitle" style={{ maxWidth: 460 }}>
-              {hasAnyFilter || activeAlbum
-                ? "Try adjusting your filters or adding items to this album."
+              {hasAnyFilter || activeAlbum || activePerson
+                ? "Try adjusting your filters or reviewing this album or person."
                 : `You have ${sources.length} registered source(s). Click Sync to index photos and videos into your unified timeline.`}
             </p>
-            {!hasAnyFilter && !activeAlbum && (
+            {!hasAnyFilter && !activeAlbum && !activePerson && (
               <button
                 type="button"
                 className="btn btn-primary"
@@ -753,7 +778,7 @@ export function PhotosView({
         )}
       </div>
 
-      {buckets.length > 0 && !activeAlbum && (
+      {buckets.length > 0 && !activeAlbum && !activePerson && (
         <aside className="timeline-rail" aria-label="Jump to month">
           <div className="timeline-rail-title">Timeline</div>
           <button

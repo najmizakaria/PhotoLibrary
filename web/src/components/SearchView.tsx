@@ -35,12 +35,12 @@ interface SearchViewProps {
 }
 
 const EXAMPLE_QUERIES = [
+  "me wearing a black shirt",
   "sunset at the beach",
   "photos from Terengganu",
   "receipt",
   "favorite photos",
   "videos",
-  "food on a table",
 ];
 
 export function SearchView({

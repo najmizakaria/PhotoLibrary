@@ -14,13 +14,16 @@ from fastapi import APIRouter, HTTPException, Query, Request, WebSocket, WebSock
 from fastapi.responses import FileResponse
 
 from .. import __version__
+from ..ai.face_clustering import cluster_faces
 from ..auth import SessionAuth, verify_websocket_auth
 from ..config import UserSettings, recommended_threads_for_profile
 from ..db.repository import (
     AlbumRecord,
     DuplicateGroupRecord,
+    FaceDetectionRecord,
     MediaDetailRecord,
     MediaGridItem,
+    PersonRecord,
     SourceRecord,
 )
 from ..media import detect_optional_media_tools, generate_thumbnails
@@ -40,17 +43,21 @@ from .schemas import (
     CatalogSummaryResponse,
     DeleteOriginalRequest,
     DeleteOriginalResponse,
+    DetachFacesRequest,
     DuplicateGroupResponse,
     DuplicateMemberResponse,
     DuplicateScanRequest,
     DuplicateScanResponse,
     EngineStatusResponse,
+    FaceDetectionResponse,
     FacetCountResponse,
     FolderPickResponse,
     HealthResponse,
     HybridSearchHitResponse,
     HybridSearchRequest,
     HybridSearchResponse,
+    IgnoreFacesRequest,
+    IgnoreFacesResponse,
     ImportExecuteRequest,
     ImportExecuteResponse,
     ImportPreviewRequest,
@@ -63,6 +70,12 @@ from .schemas import (
     MediaListResponse,
     MediaPatchRequest,
     ParsedChipResponse,
+    PeopleMergeRequest,
+    PersonPatchRequest,
+    PersonResponse,
+    PurgeBiometricsRequest,
+    PurgeBiometricsResponse,
+    ReclusterResponse,
     SettingsPatchRequest,
     ShutdownResponse,
     SourceCreateRequest,
@@ -121,6 +134,39 @@ def _to_media_item_response(item: MediaGridItem) -> MediaItemResponse:
     )
 
 
+def _to_face_response(face: FaceDetectionRecord) -> FaceDetectionResponse:
+    return FaceDetectionResponse(
+        id=face.id,
+        media_id=face.media_id,
+        person_id=face.person_id,
+        person_name=face.person_name,
+        person_is_self=face.person_is_self,
+        bbox_x=face.bbox_x,
+        bbox_y=face.bbox_y,
+        bbox_w=face.bbox_w,
+        bbox_h=face.bbox_h,
+        det_confidence=face.det_confidence,
+        quality_score=face.quality_score,
+        assignment_source=face.assignment_source,
+        file_name=face.file_name,
+        captured_at_utc=face.captured_at_utc,
+    )
+
+
+def _to_person_response(person: PersonRecord) -> PersonResponse:
+    return PersonResponse(
+        id=person.id,
+        display_name=person.display_name,
+        is_self=person.is_self,
+        is_hidden=person.is_hidden,
+        cover_face_id=person.cover_face_id,
+        face_count=person.face_count,
+        photo_count=person.photo_count,
+        created_at=person.created_at,
+        updated_at=person.updated_at,
+    )
+
+
 def _to_media_detail_response(detail: MediaDetailRecord) -> MediaDetailResponse:
     base = _to_media_item_response(detail.item)
     return MediaDetailResponse(
@@ -145,6 +191,7 @@ def _to_media_detail_response(detail: MediaDetailRecord) -> MediaDetailResponse:
         thumb_state=detail.thumb_state,
         last_error=detail.last_error,
         album_ids=detail.album_ids,
+        faces=[_to_face_response(f) for f in detail.faces],
     )
 
 
@@ -377,6 +424,7 @@ def list_media(
     favorites_only: bool = Query(default=False),
     show_hidden: bool = Query(default=False),
     album_id: str | None = Query(default=None),
+    person_id: str | None = Query(default=None),
     geo_country: str | None = Query(default=None),
     geo_state: str | None = Query(default=None),
     geo_city: str | None = Query(default=None),
@@ -392,6 +440,7 @@ def list_media(
         favorites_only=favorites_only,
         show_hidden=show_hidden,
         album_id=album_id,
+        person_id=person_id,
         geo_country=geo_country,
         geo_state=geo_state,
         geo_city=geo_city,
@@ -847,7 +896,10 @@ async def start_ai_indexing(
     payload: AiIndexStartRequest | None = None,
 ) -> AiJobStatusResponse:
     mode = payload.mode if payload is not None else "embeddings"
-    snapshot = await request.app.state.ai_manager.start(mode=mode)
+    try:
+        snapshot = await request.app.state.ai_manager.start(mode=mode)
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     return AiJobStatusResponse.model_validate(snapshot.to_dict())
 
 
@@ -908,6 +960,150 @@ async def hybrid_search(
         indexed_vectors=result.indexed_vectors,
         latency_ms=result.latency_ms,
     )
+
+
+# --- Milestone 4: People, Face Organization & Biometric Privacy ---
+
+
+@router.get("/people", response_model=list[PersonResponse], dependencies=[SessionAuth])
+def list_people(
+    request: Request,
+    include_hidden: bool = Query(default=False),
+) -> list[PersonResponse]:
+    people = request.app.state.repository.list_people(include_hidden=include_hidden)
+    return [_to_person_response(p) for p in people]
+
+
+@router.patch("/people/{person_id}", response_model=PersonResponse, dependencies=[SessionAuth])
+async def patch_person(
+    person_id: str,
+    payload: PersonPatchRequest,
+    request: Request,
+) -> PersonResponse:
+    updates = payload.model_dump(exclude_unset=True)
+    person = request.app.state.repository.update_person(person_id, updates)
+    if person is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Person '{person_id}' not found.",
+        )
+    resp = _to_person_response(person)
+    await request.app.state.event_hub.publish("person.updated", resp.model_dump(mode="json"))
+    return resp
+
+
+@router.get(
+    "/people/{person_id}/faces",
+    response_model=list[FaceDetectionResponse],
+    dependencies=[SessionAuth],
+)
+def list_person_faces(person_id: str, request: Request) -> list[FaceDetectionResponse]:
+    faces = request.app.state.repository.list_person_faces(person_id)
+    return [_to_face_response(f) for f in faces]
+
+
+@router.post("/people/merge", response_model=PersonResponse, dependencies=[SessionAuth])
+async def merge_people(
+    payload: PeopleMergeRequest,
+    request: Request,
+) -> PersonResponse:
+    try:
+        merged = request.app.state.repository.merge_people(
+            target_person_id=payload.target_person_id,
+            source_person_ids=payload.source_person_ids,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    resp = _to_person_response(merged)
+    await request.app.state.event_hub.publish("people.merged", resp.model_dump(mode="json"))
+    return resp
+
+
+@router.post(
+    "/people/{person_id}/detach-faces",
+    response_model=PersonResponse,
+    dependencies=[SessionAuth],
+)
+async def detach_faces(
+    person_id: str,
+    payload: DetachFacesRequest,
+    request: Request,
+) -> PersonResponse:
+    try:
+        dest = request.app.state.repository.detach_faces(
+            person_id=person_id,
+            face_ids=payload.face_ids,
+            target_person_id=payload.target_person_id,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    resp = _to_person_response(dest)
+    await request.app.state.event_hub.publish("people.split", resp.model_dump(mode="json"))
+    return resp
+
+
+@router.post("/faces/ignore", response_model=IgnoreFacesResponse, dependencies=[SessionAuth])
+def ignore_faces(payload: IgnoreFacesRequest, request: Request) -> IgnoreFacesResponse:
+    count = request.app.state.repository.ignore_faces(payload.face_ids)
+    return IgnoreFacesResponse(ignored_count=count)
+
+
+@router.get("/faces/{face_id}/crop", dependencies=[SessionAuth])
+def get_face_crop(face_id: str, request: Request) -> FileResponse:
+    # Restrict face_id strictly to safe filename characters (UUID)
+    if "/" in face_id or "\\" in face_id or ".." in face_id:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid face ID.")
+    crop_path = request.app.state.config.face_crops_dir / f"{face_id}.webp"
+    if not crop_path.is_file():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Face crop not found.")
+    return FileResponse(
+        crop_path,
+        media_type="image/webp",
+        headers={"Cache-Control": "private, max-age=31536000, immutable"},
+    )
+
+
+@router.post("/people/recluster", response_model=ReclusterResponse, dependencies=[SessionAuth])
+async def recluster_people(request: Request) -> ReclusterResponse:
+    summary = await asyncio.to_thread(
+        cluster_faces,
+        request.app.state.db,
+        request.app.state.biometric_store,
+    )
+    return ReclusterResponse(
+        faces_considered=summary.faces_considered,
+        assigned_to_existing=summary.assigned_to_existing,
+        new_people_created=summary.new_people_created,
+        total_people=summary.total_people,
+    )
+
+
+@router.post(
+    "/people/purge-biometrics",
+    response_model=PurgeBiometricsResponse,
+    dependencies=[SessionAuth],
+)
+async def purge_biometrics(
+    payload: PurgeBiometricsRequest,
+    request: Request,
+) -> PurgeBiometricsResponse:
+    if not payload.confirm:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Explicit confirmation (confirm=true) is required to purge biometric data.",
+        )
+    if request.app.state.ai_manager.is_active:
+        await request.app.state.ai_manager.cancel()
+
+    counts = await asyncio.to_thread(
+        request.app.state.repository.purge_all_biometrics,
+        biometric_store=request.app.state.biometric_store,
+        face_crops_dir=request.app.state.config.face_crops_dir,
+    )
+    await request.app.state.event_hub.publish("biometrics.purged", counts)
+    return PurgeBiometricsResponse(**counts)
 
 
 # --- System Helpers ---

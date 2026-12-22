@@ -1,16 +1,20 @@
-"""VRAM-safe resumable background worker for SigLIP 2 embeddings and RapidOCR."""
+"""VRAM-safe resumable background worker for SigLIP 2 embeddings, RapidOCR, and Face Detection."""
 
 from __future__ import annotations
 
 import asyncio
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
+from ..ai.biometric_store import BiometricStore
+from ..ai.face_clustering import cluster_faces
+from ..ai.faces import FaceAnalyzer
 from ..ai.ocr import LocalOcrEngine
 from ..ai.runtime import detect_hardware, is_running_on_battery, set_background_thread_priority
 from ..ai.siglip2 import Siglip2Embedder
@@ -20,7 +24,7 @@ from ..db.connection import DatabaseManager
 from ..db.repository import CatalogRepository
 from ..events import EventHub
 
-AiJobMode = Literal["embeddings", "ocr", "all"]
+AiJobMode = Literal["embeddings", "ocr", "faces", "all"]
 AiJobState = Literal[
     "idle",
     "downloading",
@@ -46,6 +50,8 @@ class AiJobStats:
     embedded: int = 0
     ocr_processed: int = 0
     ocr_text_found: int = 0
+    faces_photos_processed: int = 0
+    faces_detected: int = 0
     errors_count: int = 0
     recent_errors: list[str] = field(default_factory=list)
 
@@ -58,6 +64,8 @@ class AiJobStats:
             "embedded": self.embedded,
             "ocr_processed": self.ocr_processed,
             "ocr_text_found": self.ocr_text_found,
+            "faces_photos_processed": self.faces_photos_processed,
+            "faces_detected": self.faces_detected,
             "errors_count": self.errors_count,
             "recent_errors": list(self.recent_errors),
         }
@@ -92,18 +100,24 @@ class AiJobManager:
         db: DatabaseManager,
         repository: CatalogRepository,
         thumbnails_dir: Path,
+        face_crops_dir: Path,
         vector_store: VectorStore,
+        biometric_store: BiometricStore,
         embedder: Siglip2Embedder,
         ocr_engine: LocalOcrEngine,
+        face_analyzer: FaceAnalyzer,
         event_hub: EventHub,
         get_settings: Callable[[], UserSettings],
     ) -> None:
         self._db = db
         self._repository = repository
         self._thumbnails_dir = thumbnails_dir
+        self._face_crops_dir = face_crops_dir
         self._vector_store = vector_store
+        self._biometric_store = biometric_store
         self._embedder = embedder
         self._ocr_engine = ocr_engine
+        self._face_analyzer = face_analyzer
         self._event_hub = event_hub
         self._get_settings = get_settings
 
@@ -128,6 +142,7 @@ class AiJobManager:
 
     def get_overview(self) -> dict[str, object]:
         hw = detect_hardware()
+        settings = self._get_settings()
         with self._db.connection() as conn:
             total_photos = int(
                 conn.execute(
@@ -159,6 +174,28 @@ class AiJobManager:
                     """
                 ).fetchone()[0]
             )
+            faces_photos = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) FROM media_pipeline_state p
+                    JOIN media_items m ON m.id = p.media_id
+                    WHERE m.media_type = 'photo'
+                      AND m.availability IN ('available', 'offline')
+                      AND p.face_state = 'done';
+                    """
+                ).fetchone()[0]
+            )
+            faces_detected = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) FROM face_detections
+                    WHERE assignment_source != 'user_ignored';
+                    """
+                ).fetchone()[0]
+            )
+            people_count = int(
+                conn.execute("SELECT COUNT(*) FROM people WHERE is_hidden = 0;").fetchone()[0]
+            )
 
         return {
             "accelerator_label": hw.accelerator_label,
@@ -166,10 +203,17 @@ class AiJobManager:
             "available_providers": hw.available_providers,
             "model_version": self._embedder.model_version,
             "model_downloaded": self._embedder.is_downloaded(),
+            "face_model_version": self._face_analyzer.model_version,
+            "face_model_downloaded": self._face_analyzer.is_downloaded(),
+            "biometrics_enabled": settings.biometrics_enabled,
+            "biometrics_encryption": self._biometric_store.encryption_scheme,
             "on_battery": is_running_on_battery(),
             "total_photos": total_photos,
             "embedded_photos": embedded_photos,
             "ocr_photos": ocr_photos,
+            "faces_photos": faces_photos,
+            "faces_detected": faces_detected,
+            "people_count": people_count,
             "indexed_vectors": self._vector_store.count(),
             "job": self._snapshot.to_dict(),
         }
@@ -177,6 +221,11 @@ class AiJobManager:
     async def start(self, mode: AiJobMode = "embeddings") -> AiJobSnapshot:
         if self.is_active:
             return self._snapshot
+
+        if mode == "faces" and not self._get_settings().biometrics_enabled:
+            raise PermissionError(
+                "Local Face Recognition (Biometrics) is disabled in Settings."
+            )
 
         self._pause_event.clear()
         self._cancel_event.clear()
@@ -217,9 +266,10 @@ class AiJobManager:
                 self._snapshot.last_error = str(exc)
                 await self._event_hub.publish("ai.failed", self._snapshot.to_dict())
             finally:
-                # Guarantee GPU VRAM & OCR RAM are released after every job
+                # Guarantee GPU VRAM & RAM are released after every job
                 self._embedder.unload_vision()
                 self._ocr_engine.unload()
+                self._face_analyzer.unload()
 
         self._task = asyncio.create_task(_runner())
         return self._snapshot
@@ -275,10 +325,10 @@ class AiJobManager:
         settings = self._get_settings()
         self._embedder.set_max_cpu_threads(settings.max_worker_threads)
         self._ocr_engine.set_max_cpu_threads(settings.max_worker_threads)
+        self._face_analyzer.set_max_cpu_threads(settings.max_worker_threads)
 
         if mode in ("embeddings", "all"):
             self._run_embeddings_stage(stats, publish)
-            # Strict one-model-in-VRAM discipline before starting OCR
             self._embedder.unload_vision()
 
         if self._cancel_event.is_set():
@@ -287,6 +337,13 @@ class AiJobManager:
         if mode in ("ocr", "all"):
             self._run_ocr_stage(stats, publish)
             self._ocr_engine.unload()
+
+        if self._cancel_event.is_set():
+            return
+
+        if mode == "faces" or (mode == "all" and settings.biometrics_enabled):
+            self._run_faces_stage(stats, publish)
+            self._face_analyzer.unload()
 
     def _run_embeddings_stage(
         self,
@@ -324,8 +381,10 @@ class AiJobManager:
             return
 
         settings = self._get_settings()
-        batch_size = 4 if settings.resource_profile == "quiet" else (
-            12 if settings.resource_profile == "turbo" else 8
+        batch_size = (
+            4
+            if settings.resource_profile == "quiet"
+            else (12 if settings.resource_profile == "turbo" else 8)
         )
 
         for start_idx in range(0, len(rows), batch_size):
@@ -374,7 +433,6 @@ class AiJobManager:
                     )
 
             publish("ai.progress", stats, None)
-            # Cooperative laptop cooling breather in Quiet / Balanced profiles
             cur_profile = self._get_settings().resource_profile
             if cur_profile == "quiet":
                 time.sleep(0.12)
@@ -467,6 +525,154 @@ class AiJobManager:
                 elif cur_profile == "balanced":
                     time.sleep(0.03)
 
+    def _run_faces_stage(
+        self,
+        stats: AiJobStats,
+        publish: Callable[[str, AiJobStats, AiJobState | None], None],
+    ) -> None:
+        stats.stage = "faces"
+        if not self._face_analyzer.is_downloaded():
+            publish("ai.downloading", stats, "downloading")
+            self._face_analyzer.ensure_downloaded()
+            publish("ai.progress", stats, "running")
+
+        with self._db.connection() as conn:
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT m.id, m.file_name, m.thumb_md_relpath, m.thumb_sm_relpath
+                    FROM media_items m
+                    JOIN media_pipeline_state p ON p.media_id = m.id
+                    WHERE m.media_type = 'photo'
+                      AND m.availability IN ('available', 'offline')
+                      AND (p.face_state IN ('pending', 'failed')
+                           OR p.face_model_ver IS NULL
+                           OR p.face_model_ver != ?)
+                    ORDER BY m.captured_at_utc DESC;
+                    """,
+                    (self._face_analyzer.model_version,),
+                ).fetchall()
+            ]
+
+        stats.total_pending = len(rows)
+        stats.processed = 0
+        publish("ai.progress", stats, "running")
+
+        pending_biometrics: dict[str, object] = {}
+        self._face_crops_dir.mkdir(parents=True, exist_ok=True)
+
+        for row in rows:
+            if self._check_control(stats, publish):
+                break
+
+            mid = str(row["id"])
+            img_path = self._resolve_photo_image_path(row)
+            now = _utc_now()
+            if img_path is None:
+                stats.processed += 1
+                continue
+
+            try:
+                detected = self._face_analyzer.analyze_image(img_path)
+                stats.provider_used = self._face_analyzer.provider_used
+
+                face_db_rows: list[tuple[object, ...]] = []
+                for face in detected:
+                    face_id = str(uuid.uuid4())
+                    emb_ref = face_id
+                    pending_biometrics[emb_ref] = face.embedding
+
+                    crop_path = self._face_crops_dir / f"{face_id}.webp"
+                    tmp_crop = crop_path.with_suffix(".webp.tmp")
+                    face.crop_image.save(tmp_crop, format="WEBP", quality=82, method=4)
+                    tmp_crop.replace(crop_path)
+
+                    face_db_rows.append(
+                        (
+                            face_id,
+                            mid,
+                            face.bbox_x,
+                            face.bbox_y,
+                            face.bbox_w,
+                            face.bbox_h,
+                            face.det_confidence,
+                            face.quality_score,
+                            emb_ref,
+                            now,
+                            now,
+                        )
+                    )
+
+                with self._db.transaction() as conn:
+                    # Remove only stale 'auto' detections if reprocessing a photo
+                    conn.execute(
+                        "DELETE FROM face_detections "
+                        "WHERE media_id = ? AND assignment_source = 'auto';",
+                        (mid,),
+                    )
+                    if face_db_rows:
+                        conn.executemany(
+                            """
+                            INSERT INTO face_detections (
+                                id, media_id, bbox_x, bbox_y, bbox_w, bbox_h,
+                                det_confidence, quality_score, embedding_ref,
+                                assignment_source, created_at, updated_at
+                            )
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'auto', ?, ?);
+                            """,
+                            face_db_rows,
+                        )
+                    conn.execute(
+                        """
+                        UPDATE media_pipeline_state
+                        SET face_state = 'done', face_model_ver = ?, updated_at = ?
+                        WHERE media_id = ?;
+                        """,
+                        (self._face_analyzer.model_version, now, mid),
+                    )
+
+                stats.faces_photos_processed += 1
+                stats.faces_detected += len(detected)
+
+                # Flush encrypted biometric batch periodically for crash safety
+                if len(pending_biometrics) >= 25:
+                    self._biometric_store.put_many(pending_biometrics)  # type: ignore[arg-type]
+                    pending_biometrics.clear()
+            except Exception as exc:
+                stats.errors_count += 1
+                stats.recent_errors.append(f"{row['file_name']}: {exc}")
+                if len(stats.recent_errors) > 30:
+                    stats.recent_errors.pop(0)
+                with self._db.transaction() as conn:
+                    conn.execute(
+                        """
+                        UPDATE media_pipeline_state
+                        SET face_state = 'failed', last_error = ?, updated_at = ?
+                        WHERE media_id = ?;
+                        """,
+                        (str(exc), now, mid),
+                    )
+            finally:
+                stats.processed += 1
+                if stats.processed % 5 == 0 or stats.processed == stats.total_pending:
+                    publish("ai.progress", stats, None)
+                cur_profile = self._get_settings().resource_profile
+                if cur_profile == "quiet":
+                    time.sleep(0.10)
+                elif cur_profile == "balanced":
+                    time.sleep(0.02)
+
+        if pending_biometrics:
+            self._biometric_store.put_many(pending_biometrics)  # type: ignore[arg-type]
+            pending_biometrics.clear()
+
+        # Release VRAM before running CPU clustering
+        self._face_analyzer.unload()
+        stats.stage = "clustering"
+        publish("ai.progress", stats, None)
+        cluster_faces(self._db, self._biometric_store)
+
     async def pause(self) -> AiJobSnapshot:
         if self.is_active and not self._pause_event.is_set():
             self._pause_event.set()
@@ -499,3 +705,4 @@ class AiJobManager:
                 self._task.cancel()
         self._embedder.unload_all()
         self._ocr_engine.unload()
+        self._face_analyzer.unload()

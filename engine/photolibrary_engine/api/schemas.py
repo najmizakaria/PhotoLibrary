@@ -165,6 +165,23 @@ class LibraryFacetsResponse(BaseModel):
     open_duplicates_count: int
 
 
+class FaceDetectionResponse(BaseModel):
+    id: str
+    media_id: str
+    person_id: str | None = None
+    person_name: str | None = None
+    person_is_self: bool = False
+    bbox_x: float
+    bbox_y: float
+    bbox_w: float
+    bbox_h: float
+    det_confidence: float
+    quality_score: float | None = None
+    assignment_source: str
+    file_name: str | None = None
+    captured_at_utc: str | None = None
+
+
 class MediaDetailResponse(MediaItemResponse):
     captured_tz_offset: str | None
     orientation: int
@@ -186,6 +203,7 @@ class MediaDetailResponse(MediaItemResponse):
     thumb_state: str
     last_error: str | None
     album_ids: list[str] = Field(default_factory=list)
+    faces: list[FaceDetectionResponse] = Field(default_factory=list)
 
 
 class MediaPatchRequest(BaseModel):
@@ -339,6 +357,8 @@ class AiJobStatsResponse(BaseModel):
     embedded: int = 0
     ocr_processed: int = 0
     ocr_text_found: int = 0
+    faces_photos_processed: int = 0
+    faces_detected: int = 0
     errors_count: int = 0
     recent_errors: list[str] = Field(default_factory=list)
 
@@ -354,7 +374,7 @@ class AiJobStatusResponse(BaseModel):
         "completed",
         "failed",
     ]
-    mode: Literal["embeddings", "ocr", "all"] | None = None
+    mode: Literal["embeddings", "ocr", "faces", "all"] | None = None
     started_at: str | None = None
     finished_at: str | None = None
     last_error: str | None = None
@@ -367,16 +387,23 @@ class AiOverviewResponse(BaseModel):
     available_providers: list[str]
     model_version: str
     model_downloaded: bool
+    face_model_version: str
+    face_model_downloaded: bool
+    biometrics_enabled: bool
+    biometrics_encryption: str
     on_battery: bool
     total_photos: int
     embedded_photos: int
     ocr_photos: int
+    faces_photos: int
+    faces_detected: int
+    people_count: int
     indexed_vectors: int
     job: AiJobStatusResponse
 
 
 class AiIndexStartRequest(BaseModel):
-    mode: Literal["embeddings", "ocr", "all"] = "embeddings"
+    mode: Literal["embeddings", "ocr", "faces", "all"] = "embeddings"
 
 
 class ParsedChipResponse(BaseModel):
@@ -410,3 +437,60 @@ class HybridSearchResponse(BaseModel):
     model_ready: bool
     indexed_vectors: int
     latency_ms: float
+
+
+# --- Milestone 4: People & Biometrics ---
+
+
+class PersonResponse(BaseModel):
+    id: str
+    display_name: str | None = None
+    is_self: bool = False
+    is_hidden: bool = False
+    cover_face_id: str | None = None
+    face_count: int = 0
+    photo_count: int = 0
+    created_at: str
+    updated_at: str
+
+
+class PersonPatchRequest(BaseModel):
+    display_name: str | None = None
+    is_self: bool | None = None
+    is_hidden: bool | None = None
+    cover_face_id: str | None = None
+
+
+class PeopleMergeRequest(BaseModel):
+    target_person_id: str = Field(min_length=1)
+    source_person_ids: list[str] = Field(min_length=1)
+
+
+class DetachFacesRequest(BaseModel):
+    face_ids: list[str] = Field(min_length=1)
+    target_person_id: str | None = None
+
+
+class IgnoreFacesRequest(BaseModel):
+    face_ids: list[str] = Field(min_length=1)
+
+
+class IgnoreFacesResponse(BaseModel):
+    ignored_count: int
+
+
+class ReclusterResponse(BaseModel):
+    faces_considered: int
+    assigned_to_existing: int
+    new_people_created: int
+    total_people: int
+
+
+class PurgeBiometricsRequest(BaseModel):
+    confirm: bool = Field(description="Must be explicitly true to wipe all biometric data.")
+
+
+class PurgeBiometricsResponse(BaseModel):
+    faces_deleted: int
+    people_deleted: int
+    crops_deleted: int

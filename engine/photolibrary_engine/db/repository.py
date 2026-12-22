@@ -11,6 +11,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from ..ai.biometric_store import BiometricStore
+from ..ai.face_clustering import refresh_people_fts_for_media
 from ..media.geocoder import format_geo_text
 from .connection import DatabaseManager
 from .migrations import get_schema_version
@@ -82,6 +84,37 @@ class MediaGridItem:
 
 
 @dataclass(frozen=True)
+class FaceDetectionRecord:
+    id: str
+    media_id: str
+    person_id: str | None
+    person_name: str | None
+    person_is_self: bool
+    bbox_x: float
+    bbox_y: float
+    bbox_w: float
+    bbox_h: float
+    det_confidence: float
+    quality_score: float | None
+    assignment_source: str
+    file_name: str | None = None
+    captured_at_utc: str | None = None
+
+
+@dataclass(frozen=True)
+class PersonRecord:
+    id: str
+    display_name: str | None
+    is_self: bool
+    is_hidden: bool
+    cover_face_id: str | None
+    face_count: int
+    photo_count: int
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
 class MediaDetailRecord:
     item: MediaGridItem
     captured_tz_offset: str | None
@@ -104,6 +137,7 @@ class MediaDetailRecord:
     thumb_state: str
     last_error: str | None
     album_ids: list[str] = field(default_factory=list)
+    faces: list[FaceDetectionRecord] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -378,6 +412,7 @@ class CatalogRepository:
         favorites_only: bool = False,
         show_hidden: bool = False,
         album_id: str | None = None,
+        person_id: str | None = None,
         geo_country: str | None = None,
         geo_state: str | None = None,
         geo_city: str | None = None,
@@ -414,6 +449,13 @@ class CatalogRepository:
         if geo_city:
             where_clauses.append("LOWER(COALESCE(m.geo_city, '')) = LOWER(?)")
             params.append(geo_city)
+        if person_id:
+            where_clauses.append(
+                "EXISTS (SELECT 1 FROM face_detections fd "
+                "WHERE fd.media_id = m.id AND fd.person_id = ? "
+                "AND fd.assignment_source != 'user_ignored')"
+            )
+            params.append(person_id)
         if camera:
             joins.append("LEFT JOIN media_exif e ON e.media_id = m.id")
             where_clauses.append(
@@ -651,6 +693,19 @@ class CatalogRepository:
             alb_rows = conn.execute(
                 "SELECT album_id FROM album_items WHERE media_id = ?;", (media_id,)
             ).fetchall()
+            face_rows = conn.execute(
+                """
+                SELECT fd.id, fd.media_id, fd.person_id, p.display_name AS person_name,
+                       COALESCE(p.is_self, 0) AS person_is_self,
+                       fd.bbox_x, fd.bbox_y, fd.bbox_w, fd.bbox_h,
+                       fd.det_confidence, fd.quality_score, fd.assignment_source
+                FROM face_detections fd
+                LEFT JOIN people p ON p.id = fd.person_id
+                WHERE fd.media_id = ? AND fd.assignment_source != 'user_ignored'
+                ORDER BY fd.bbox_x ASC;
+                """,
+                (media_id,),
+            ).fetchall()
 
         grid_item = _row_to_grid_item(row)
         return MediaDetailRecord(
@@ -677,6 +732,25 @@ class CatalogRepository:
             thumb_state=str(row["thumb_state"]),
             last_error=str(row["last_error"]) if row["last_error"] else None,
             album_ids=[str(r["album_id"]) for r in alb_rows],
+            faces=[
+                FaceDetectionRecord(
+                    id=str(fr["id"]),
+                    media_id=str(fr["media_id"]),
+                    person_id=str(fr["person_id"]) if fr["person_id"] else None,
+                    person_name=str(fr["person_name"]) if fr["person_name"] else None,
+                    person_is_self=bool(fr["person_is_self"]),
+                    bbox_x=float(fr["bbox_x"]),
+                    bbox_y=float(fr["bbox_y"]),
+                    bbox_w=float(fr["bbox_w"]),
+                    bbox_h=float(fr["bbox_h"]),
+                    det_confidence=float(fr["det_confidence"]),
+                    quality_score=(
+                        float(fr["quality_score"]) if fr["quality_score"] is not None else None
+                    ),
+                    assignment_source=str(fr["assignment_source"]),
+                )
+                for fr in face_rows
+            ],
         )
 
     def update_media_metadata(
@@ -1104,6 +1178,515 @@ class CatalogRepository:
                 (now, group_id),
             )
             return cursor.rowcount > 0
+
+    # --- People & Biometric Governance (Milestone 4) ---
+
+    def list_people(self, *, include_hidden: bool = False) -> list[PersonRecord]:
+        hidden_clause = "" if include_hidden else "WHERE p.is_hidden = 0"
+        with self._db.connection() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT p.id, p.display_name, p.is_self, p.is_hidden, p.cover_face_id,
+                       p.created_at, p.updated_at,
+                       COUNT(m.id) AS face_count,
+                       COUNT(DISTINCT CASE WHEN m.id IS NOT NULL THEN fd.media_id END)
+                           AS photo_count
+                FROM people p
+                LEFT JOIN face_detections fd
+                    ON fd.person_id = p.id AND fd.assignment_source != 'user_ignored'
+                LEFT JOIN media_items m
+                    ON m.id = fd.media_id AND m.availability IN ('available', 'offline')
+                {hidden_clause}
+                GROUP BY p.id
+                HAVING COUNT(m.id) > 0 OR p.display_name IS NOT NULL OR p.is_self = 1
+                ORDER BY p.is_self DESC,
+                         (p.display_name IS NULL) ASC,
+                         photo_count DESC,
+                         p.display_name COLLATE NOCASE ASC;
+                """
+            ).fetchall()
+        return [
+            PersonRecord(
+                id=str(r["id"]),
+                display_name=str(r["display_name"]) if r["display_name"] else None,
+                is_self=bool(r["is_self"]),
+                is_hidden=bool(r["is_hidden"]),
+                cover_face_id=str(r["cover_face_id"]) if r["cover_face_id"] else None,
+                face_count=int(r["face_count"]),
+                photo_count=int(r["photo_count"]),
+                created_at=str(r["created_at"]),
+                updated_at=str(r["updated_at"]),
+            )
+            for r in rows
+        ]
+
+    def get_person(self, person_id: str) -> PersonRecord | None:
+        return next((p for p in self.list_people(include_hidden=True) if p.id == person_id), None)
+
+    def list_person_faces(self, person_id: str) -> list[FaceDetectionRecord]:
+        with self._db.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT fd.id, fd.media_id, fd.person_id, p.display_name AS person_name,
+                       COALESCE(p.is_self, 0) AS person_is_self,
+                       fd.bbox_x, fd.bbox_y, fd.bbox_w, fd.bbox_h,
+                       fd.det_confidence, fd.quality_score, fd.assignment_source,
+                       m.file_name, m.captured_at_utc
+                FROM face_detections fd
+                JOIN media_items m ON m.id = fd.media_id
+                LEFT JOIN people p ON p.id = fd.person_id
+                WHERE fd.person_id = ?
+                  AND fd.assignment_source != 'user_ignored'
+                  AND m.availability IN ('available', 'offline')
+                ORDER BY m.captured_at_utc DESC, fd.det_confidence DESC;
+                """,
+                (person_id,),
+            ).fetchall()
+        return [
+            FaceDetectionRecord(
+                id=str(r["id"]),
+                media_id=str(r["media_id"]),
+                person_id=str(r["person_id"]) if r["person_id"] else None,
+                person_name=str(r["person_name"]) if r["person_name"] else None,
+                person_is_self=bool(r["person_is_self"]),
+                bbox_x=float(r["bbox_x"]),
+                bbox_y=float(r["bbox_y"]),
+                bbox_w=float(r["bbox_w"]),
+                bbox_h=float(r["bbox_h"]),
+                det_confidence=float(r["det_confidence"]),
+                quality_score=(
+                    float(r["quality_score"]) if r["quality_score"] is not None else None
+                ),
+                assignment_source=str(r["assignment_source"]),
+                file_name=str(r["file_name"]),
+                captured_at_utc=str(r["captured_at_utc"]) if r["captured_at_utc"] else None,
+            )
+            for r in rows
+        ]
+
+    def update_person(self, person_id: str, updates: dict[str, Any]) -> PersonRecord | None:
+        now = _utc_now_iso()
+        set_parts: list[str] = []
+        params: list[object] = []
+
+        if "display_name" in updates:
+            raw_name = updates["display_name"]
+            cleaned = (
+                str(raw_name).strip()
+                if raw_name is not None and str(raw_name).strip()
+                else None
+            )
+            set_parts.append("display_name = ?")
+            params.append(cleaned)
+        if "is_self" in updates:
+            set_parts.append("is_self = ?")
+            params.append(1 if updates["is_self"] else 0)
+        if "is_hidden" in updates:
+            set_parts.append("is_hidden = ?")
+            params.append(1 if updates["is_hidden"] else 0)
+        if "cover_face_id" in updates:
+            set_parts.append("cover_face_id = ?")
+            params.append(updates["cover_face_id"])
+
+        if not set_parts:
+            return self.get_person(person_id)
+
+        set_parts.append("updated_at = ?")
+        params.append(now)
+        params.append(person_id)
+
+        with self._db.transaction() as conn:
+            if updates.get("is_self"):
+                conn.execute(
+                    "UPDATE people SET is_self = 0, updated_at = ? WHERE id != ?;",
+                    (now, person_id),
+                )
+            cursor = conn.execute(
+                f"UPDATE people SET {', '.join(set_parts)} WHERE id = ?;",
+                params,
+            )
+            if cursor.rowcount == 0:
+                return None
+
+            mids = [
+                str(r["media_id"])
+                for r in conn.execute(
+                    "SELECT DISTINCT media_id FROM face_detections WHERE person_id = ?;",
+                    (person_id,),
+                ).fetchall()
+            ]
+            refresh_people_fts_for_media(conn, mids)
+
+        return self.get_person(person_id)
+
+    def merge_people(
+        self,
+        *,
+        target_person_id: str,
+        source_person_ids: list[str],
+    ) -> PersonRecord:
+        """Merge source people into target person with permanent MUST_LINK user confirmation."""
+        src_ids = [sid for sid in dict.fromkeys(source_person_ids) if sid != target_person_id]
+        if not src_ids:
+            target = self.get_person(target_person_id)
+            if target is None:
+                raise KeyError(f"Target person '{target_person_id}' not found.")
+            return target
+
+        now = _utc_now_iso()
+        with self._db.transaction() as conn:
+            if (
+                conn.execute("SELECT 1 FROM people WHERE id = ?;", (target_person_id,)).fetchone()
+                is None
+            ):
+                raise KeyError(f"Target person '{target_person_id}' not found.")
+
+            target_faces = [
+                str(r["id"])
+                for r in conn.execute(
+                    "SELECT id FROM face_detections WHERE person_id = ? LIMIT 15;",
+                    (target_person_id,),
+                ).fetchall()
+            ]
+            src_placeholders = ",".join("?" for _ in src_ids)
+            moving_faces = [
+                str(r["id"])
+                for r in conn.execute(
+                    f"SELECT id FROM face_detections WHERE person_id IN ({src_placeholders});",
+                    src_ids,
+                ).fetchall()
+            ]
+            affected_media = [
+                str(r["media_id"])
+                for r in conn.execute(
+                    f"SELECT DISTINCT media_id FROM face_detections "
+                    f"WHERE person_id IN ({src_placeholders}) OR person_id = ?;",
+                    [*src_ids, target_person_id],
+                ).fetchall()
+            ]
+
+            # Reassign faces to target person as user_confirmed
+            conn.execute(
+                f"""
+                UPDATE face_detections
+                SET person_id = ?, cluster_id = ?, assignment_source = 'user_confirmed',
+                    updated_at = ?
+                WHERE person_id IN ({src_placeholders});
+                """,
+                [target_person_id, target_person_id, now, *src_ids],
+            )
+            conn.execute(
+                """
+                UPDATE face_detections
+                SET assignment_source = 'user_confirmed', updated_at = ?
+                WHERE person_id = ? AND assignment_source = 'auto';
+                """,
+                (now, target_person_id),
+            )
+
+            # Record MUST_LINK constraints and clear any conflicting CANNOT_LINK
+            anchor = (
+                target_faces[0]
+                if target_faces
+                else (moving_faces[0] if moving_faces else None)
+            )
+            if anchor:
+                for fid in moving_faces[:25]:
+                    if fid == anchor:
+                        continue
+                    a, b = sorted((anchor, fid))
+                    conn.execute(
+                        "DELETE FROM face_constraints WHERE face_id_a = ? AND face_id_b = ?;",
+                        (a, b),
+                    )
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO face_constraints (
+                            id, face_id_a, face_id_b, constraint_type, created_at
+                        )
+                        VALUES (?, ?, ?, 'must_link', ?);
+                        """,
+                        (str(uuid.uuid4()), a, b, now),
+                    )
+
+            # Preserve is_self, display_name, and cover_face_id if target lacks them
+            target_meta = conn.execute(
+                "SELECT display_name, cover_face_id FROM people WHERE id = ?;",
+                (target_person_id,),
+            ).fetchone()
+            src_meta = conn.execute(
+                f"""
+                SELECT MAX(is_self) AS had_self,
+                       MAX(display_name) AS src_name,
+                       MAX(cover_face_id) AS src_cover
+                FROM people WHERE id IN ({src_placeholders});
+                """,
+                src_ids,
+            ).fetchone()
+            if src_meta and src_meta["had_self"]:
+                conn.execute(
+                    "UPDATE people SET is_self = 1, updated_at = ? WHERE id = ?;",
+                    (now, target_person_id),
+                )
+            if (
+                target_meta
+                and not target_meta["display_name"]
+                and src_meta
+                and src_meta["src_name"]
+            ):
+                conn.execute(
+                    "UPDATE people SET display_name = ?, updated_at = ? WHERE id = ?;",
+                    (str(src_meta["src_name"]), now, target_person_id),
+                )
+            if (
+                target_meta
+                and not target_meta["cover_face_id"]
+                and src_meta
+                and src_meta["src_cover"]
+            ):
+                conn.execute(
+                    "UPDATE people SET cover_face_id = ?, updated_at = ? WHERE id = ?;",
+                    (str(src_meta["src_cover"]), now, target_person_id),
+                )
+
+            conn.execute(f"DELETE FROM people WHERE id IN ({src_placeholders});", src_ids)
+            conn.execute("UPDATE people SET updated_at = ? WHERE id = ?;", (now, target_person_id))
+            refresh_people_fts_for_media(conn, affected_media)
+            conn.execute(
+                """
+                INSERT INTO audit_log (action, target_type, target_id, details_json, created_at)
+                VALUES (?, ?, ?, ?, ?);
+                """,
+                (
+                    "people.merged",
+                    "person",
+                    target_person_id,
+                    json.dumps({"merged_source_ids": src_ids, "faces_moved": len(moving_faces)}),
+                    now,
+                ),
+            )
+
+        merged = self.get_person(target_person_id)
+        assert merged is not None
+        return merged
+
+    def detach_faces(
+        self,
+        *,
+        person_id: str,
+        face_ids: list[str],
+        target_person_id: str | None = None,
+    ) -> PersonRecord:
+        """Split faces out of `person_id` and write permanent CANNOT_LINK locks."""
+        unique_faces = list(dict.fromkeys(face_ids))
+        if not unique_faces:
+            raise ValueError("At least one face_id must be specified.")
+
+        now = _utc_now_iso()
+        with self._db.transaction() as conn:
+            f_placeholders = ",".join("?" for _ in unique_faces)
+            existing_faces = [
+                str(r["id"])
+                for r in conn.execute(
+                    f"SELECT id FROM face_detections WHERE id IN ({f_placeholders});",
+                    unique_faces,
+                ).fetchall()
+            ]
+            if not existing_faces:
+                raise KeyError("None of the specified face_ids were found.")
+            unique_faces = existing_faces
+            f_placeholders = ",".join("?" for _ in unique_faces)
+
+            remaining_in_old = [
+                str(r["id"])
+                for r in conn.execute(
+                    f"""
+                    SELECT id FROM face_detections
+                    WHERE person_id = ? AND id NOT IN ({f_placeholders})
+                      AND assignment_source != 'user_ignored'
+                    ORDER BY det_confidence DESC
+                    LIMIT 20;
+                    """,
+                    [person_id, *unique_faces],
+                ).fetchall()
+            ]
+            affected_media = [
+                str(r["media_id"])
+                for r in conn.execute(
+                    f"SELECT DISTINCT media_id FROM face_detections "
+                    f"WHERE id IN ({f_placeholders});",
+                    unique_faces,
+                ).fetchall()
+            ]
+
+            dest_pid = target_person_id
+            if dest_pid is None:
+                dest_pid = str(uuid.uuid4())
+                conn.execute(
+                    """
+                    INSERT INTO people (
+                        id, display_name, is_self, is_hidden, cover_face_id,
+                        created_at, updated_at
+                    )
+                    VALUES (?, NULL, 0, 0, ?, ?, ?);
+                    """,
+                    (dest_pid, unique_faces[0], now, now),
+                )
+            elif (
+                conn.execute("SELECT 1 FROM people WHERE id = ?;", (dest_pid,)).fetchone() is None
+            ):
+                raise KeyError(f"Target person '{dest_pid}' not found.")
+
+            conn.execute(
+                f"""
+                UPDATE face_detections
+                SET person_id = ?, cluster_id = ?, assignment_source = 'user_confirmed',
+                    updated_at = ?
+                WHERE id IN ({f_placeholders});
+                """,
+                [dest_pid, dest_pid, now, *unique_faces],
+            )
+
+            # Permanent CANNOT_LINK locks between detached faces and remaining faces of old person
+            for detached_fid in unique_faces:
+                for kept_fid in remaining_in_old:
+                    a, b = sorted((detached_fid, kept_fid))
+                    conn.execute(
+                        "DELETE FROM face_constraints WHERE face_id_a = ? AND face_id_b = ?;",
+                        (a, b),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO face_constraints (
+                            id, face_id_a, face_id_b, constraint_type, created_at
+                        )
+                        VALUES (?, ?, ?, 'cannot_link', ?);
+                        """,
+                        (str(uuid.uuid4()), a, b, now),
+                    )
+
+            # Update old person cover if their cover face was detached
+            old_row = conn.execute(
+                "SELECT cover_face_id FROM people WHERE id = ?;", (person_id,)
+            ).fetchone()
+            if old_row and old_row["cover_face_id"] in unique_faces:
+                next_cover = remaining_in_old[0] if remaining_in_old else None
+                conn.execute(
+                    "UPDATE people SET cover_face_id = ?, updated_at = ? WHERE id = ?;",
+                    (next_cover, now, person_id),
+                )
+
+            refresh_people_fts_for_media(conn, affected_media)
+
+        dest = self.get_person(dest_pid)
+        assert dest is not None
+        return dest
+
+    def ignore_faces(self, face_ids: list[str]) -> int:
+        if not face_ids:
+            return 0
+        now = _utc_now_iso()
+        placeholders = ",".join("?" for _ in face_ids)
+        with self._db.transaction() as conn:
+            affected_media = [
+                str(r["media_id"])
+                for r in conn.execute(
+                    f"SELECT DISTINCT media_id FROM face_detections WHERE id IN ({placeholders});",
+                    face_ids,
+                ).fetchall()
+            ]
+            affected_people = [
+                str(r["id"])
+                for r in conn.execute(
+                    f"SELECT id FROM people WHERE cover_face_id IN ({placeholders});",
+                    face_ids,
+                ).fetchall()
+            ]
+            cursor = conn.execute(
+                f"""
+                UPDATE face_detections
+                SET person_id = NULL, assignment_source = 'user_ignored', updated_at = ?
+                WHERE id IN ({placeholders});
+                """,
+                [now, *face_ids],
+            )
+            for pid in affected_people:
+                best = conn.execute(
+                    """
+                    SELECT id FROM face_detections
+                    WHERE person_id = ? AND assignment_source != 'user_ignored'
+                    ORDER BY det_confidence DESC
+                    LIMIT 1;
+                    """,
+                    (pid,),
+                ).fetchone()
+                conn.execute(
+                    "UPDATE people SET cover_face_id = ?, updated_at = ? WHERE id = ?;",
+                    (str(best["id"]) if best else None, now, pid),
+                )
+            refresh_people_fts_for_media(conn, affected_media)
+            return int(cursor.rowcount)
+
+    def purge_all_biometrics(
+        self,
+        *,
+        biometric_store: BiometricStore,
+        face_crops_dir: Path,
+    ) -> dict[str, int]:
+        """Permanently wipe encrypted biometric data, face records, & crops (keeps photos)."""
+        now = _utc_now_iso()
+        biometric_store.purge()
+
+        crops_deleted = 0
+        if face_crops_dir.is_dir():
+            for crop_file in face_crops_dir.glob("*.webp"):
+                try:
+                    crop_file.unlink(missing_ok=True)
+                    crops_deleted += 1
+                except OSError:
+                    pass
+
+        with self._db.transaction() as conn:
+            faces_deleted = int(
+                conn.execute("SELECT COUNT(*) FROM face_detections;").fetchone()[0]
+            )
+            people_deleted = int(conn.execute("SELECT COUNT(*) FROM people;").fetchone()[0])
+            conn.execute("DELETE FROM face_constraints;")
+            conn.execute("DELETE FROM face_detections;")
+            conn.execute("DELETE FROM people;")
+            conn.execute(
+                """
+                UPDATE media_pipeline_state
+                SET face_state = 'pending', face_model_ver = NULL, updated_at = ?;
+                """,
+                (now,),
+            )
+            conn.execute("UPDATE media_fts SET people_text = '';")
+            conn.execute(
+                """
+                INSERT INTO audit_log (action, target_type, target_id, details_json, created_at)
+                VALUES (?, ?, ?, ?, ?);
+                """,
+                (
+                    "biometrics.purged",
+                    "system",
+                    None,
+                    json.dumps(
+                        {
+                            "faces_deleted": faces_deleted,
+                            "people_deleted": people_deleted,
+                            "crops_deleted": crops_deleted,
+                        }
+                    ),
+                    now,
+                ),
+            )
+
+        return {
+            "faces_deleted": faces_deleted,
+            "people_deleted": people_deleted,
+            "crops_deleted": crops_deleted,
+        }
 
     # --- File Access & Audit ---
 

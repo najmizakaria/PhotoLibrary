@@ -149,6 +149,35 @@ export interface LibraryFacets {
   open_duplicates_count: number;
 }
 
+export interface FaceDetection {
+  id: string;
+  media_id: string;
+  person_id: string | null;
+  person_name: string | null;
+  person_is_self: boolean;
+  bbox_x: number;
+  bbox_y: number;
+  bbox_w: number;
+  bbox_h: number;
+  det_confidence: number;
+  quality_score: number | null;
+  assignment_source: string;
+  file_name: string | null;
+  captured_at_utc: string | null;
+}
+
+export interface Person {
+  id: string;
+  display_name: string | null;
+  is_self: boolean;
+  is_hidden: boolean;
+  cover_face_id: string | null;
+  face_count: number;
+  photo_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface MediaDetail extends MediaItem {
   captured_tz_offset: string | null;
   orientation: number;
@@ -170,6 +199,7 @@ export interface MediaDetail extends MediaItem {
   thumb_state: string;
   last_error: string | null;
   album_ids: string[];
+  faces: FaceDetection[];
 }
 
 export interface MediaPatch {
@@ -258,7 +288,7 @@ export interface FolderPickResult {
   cancelled: boolean;
 }
 
-export type AiJobMode = "embeddings" | "ocr" | "all";
+export type AiJobMode = "embeddings" | "ocr" | "faces" | "all";
 export type AiJobState =
   | "idle"
   | "downloading"
@@ -277,6 +307,8 @@ export interface AiJobStats {
   embedded: number;
   ocr_processed: number;
   ocr_text_found: number;
+  faces_photos_processed: number;
+  faces_detected: number;
   errors_count: number;
   recent_errors: string[];
 }
@@ -296,10 +328,17 @@ export interface AiOverview {
   available_providers: string[];
   model_version: string;
   model_downloaded: boolean;
+  face_model_version: string;
+  face_model_downloaded: boolean;
+  biometrics_enabled: boolean;
+  biometrics_encryption: string;
   on_battery: boolean;
   total_photos: number;
   embedded_photos: number;
   ocr_photos: number;
+  faces_photos: number;
+  faces_detected: number;
+  people_count: number;
   indexed_vectors: number;
   job: AiJobStatus;
 }

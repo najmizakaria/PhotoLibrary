@@ -23,6 +23,7 @@ import type {
   EngineStatus,
   LibraryFacets,
   MediaSource,
+  Person,
   SmartAlbumFilter,
   SourceType,
   SyncStatus,
@@ -31,12 +32,21 @@ import type {
 import { AlbumsView } from "./components/AlbumsView";
 import { DuplicatesView } from "./components/DuplicatesView";
 import { OverviewView } from "./components/OverviewView";
+import { PeopleView } from "./components/PeopleView";
 import { PhotosView } from "./components/PhotosView";
 import { SearchView } from "./components/SearchView";
 import { SettingsView } from "./components/SettingsView";
 import { SourcesView } from "./components/SourcesView";
 
-type TabId = "photos" | "search" | "albums" | "duplicates" | "sources" | "overview" | "settings";
+type TabId =
+  | "photos"
+  | "search"
+  | "people"
+  | "albums"
+  | "duplicates"
+  | "sources"
+  | "overview"
+  | "settings";
 
 const EMPTY_SYNC: SyncStatus = {
   state: "idle",
@@ -77,6 +87,7 @@ export function App() {
   const [facets, setFacets] = useState<LibraryFacets | null>(null);
   const [aiOverview, setAiOverview] = useState<AiOverview | null>(null);
   const [activeAlbum, setActiveAlbum] = useState<Album | null>(null);
+  const [activePerson, setActivePerson] = useState<Person | null>(null);
   const [sync, setSync] = useState<SyncStatus>(EMPTY_SYNC);
   const [refreshSignal, setRefreshSignal] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -163,6 +174,7 @@ export function App() {
     setFeedback(null);
     if (next !== "photos") {
       setActiveAlbum(null);
+      setActivePerson(null);
     }
   };
 
@@ -186,8 +198,15 @@ export function App() {
   const handleCancelSync = async () => setSync(await engineApi.cancelSync());
 
   const handleStartAi = async (mode: AiJobMode) => {
-    const job = await engineApi.startAiIndexing(mode);
-    setAiOverview((prev) => (prev ? { ...prev, job } : prev));
+    try {
+      const job = await engineApi.startAiIndexing(mode);
+      setAiOverview((prev) => (prev ? { ...prev, job } : prev));
+    } catch (err) {
+      setFeedback({
+        kind: "error",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    }
   };
   const handlePauseAi = async () => {
     const job = await engineApi.pauseAiIndexing();
@@ -351,9 +370,10 @@ export function App() {
           <button
             type="button"
             className="nav-button"
-            aria-current={tab === "photos" && !activeAlbum ? "page" : undefined}
+            aria-current={tab === "photos" && !activeAlbum && !activePerson ? "page" : undefined}
             onClick={() => {
               setActiveAlbum(null);
+              setActivePerson(null);
               handleTabChange("photos");
             }}
           >
@@ -373,6 +393,18 @@ export function App() {
             AI Search
             {aiOverview && aiOverview.indexed_vectors > 0 && (
               <span className="nav-pill">{aiOverview.indexed_vectors.toLocaleString()}</span>
+            )}
+          </button>
+          <button
+            type="button"
+            className="nav-button"
+            aria-current={tab === "people" || Boolean(activePerson) ? "page" : undefined}
+            onClick={() => handleTabChange("people")}
+          >
+            <Users size={18} aria-hidden="true" />
+            People
+            {aiOverview && aiOverview.people_count > 0 && (
+              <span className="nav-pill">{aiOverview.people_count.toLocaleString()}</span>
             )}
           </button>
           <button
@@ -429,11 +461,6 @@ export function App() {
 
         <nav className="nav-section" aria-label="Upcoming milestones">
           <div className="nav-section-label">Coming Next</div>
-          <button type="button" className="nav-button" disabled>
-            <Users size={18} aria-hidden="true" />
-            People
-            <span className="nav-pill">M4</span>
-          </button>
           <button type="button" className="nav-button" disabled>
             <Sparkles size={18} aria-hidden="true" />
             Memories
@@ -499,6 +526,7 @@ export function App() {
                 albums={albums}
                 facets={facets}
                 activeAlbum={activeAlbum}
+                activePerson={activePerson}
                 safeDeleteMode={status.settings.safe_delete_mode}
                 sync={sync}
                 refreshSignal={refreshSignal}
@@ -510,6 +538,25 @@ export function App() {
                 onExitAlbum={() => {
                   setActiveAlbum(null);
                   setTab("albums");
+                }}
+                onExitPerson={() => {
+                  setActivePerson(null);
+                  setTab("people");
+                }}
+                onLibraryChanged={() => void loadAll()}
+              />
+            )}
+            {tab === "people" && (
+              <PeopleView
+                aiOverview={aiOverview}
+                onStartFaceScan={() => void handleStartAi("faces")}
+                onPauseAi={() => void handlePauseAi()}
+                onResumeAi={() => void handleResumeAi()}
+                onCancelAi={() => void handleCancelAi()}
+                onOpenPersonPhotos={(person) => {
+                  setActiveAlbum(null);
+                  setActivePerson(person);
+                  setTab("photos");
                 }}
                 onLibraryChanged={() => void loadAll()}
               />
@@ -537,6 +584,7 @@ export function App() {
                 onCreateAlbum={handleCreateAlbum}
                 onDeleteAlbum={handleDeleteAlbum}
                 onOpenAlbum={(album) => {
+                  setActivePerson(null);
                   setActiveAlbum(album);
                   setTab("photos");
                 }}

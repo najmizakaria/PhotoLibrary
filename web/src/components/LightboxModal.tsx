@@ -17,7 +17,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
-import { engineApi, mediaOriginalUrl, mediaThumbUrl } from "../api/client";
+import { engineApi, faceCropUrl, mediaOriginalUrl, mediaThumbUrl } from "../api/client";
 import type { Album, MediaDetail, MediaItem, SafeDeleteMode } from "../api/types";
 
 interface LightboxModalProps {
@@ -516,6 +516,23 @@ export function LightboxModal({
                   : ""}
               </div>
             </div>
+
+            {detail && detail.faces.length > 0 && (
+              <div className="drawer-section">
+                <div className="drawer-label">People Detected ({detail.faces.length})</div>
+                <div className="drawer-people-list">
+                  {detail.faces.map((face) => (
+                    <div key={face.id} className="drawer-person-pill">
+                      <img src={faceCropUrl(face.id)} alt={face.person_name ?? "Face"} />
+                      <span>
+                        {face.person_name ?? "Unnamed"}
+                        {face.person_is_self ? " (Me)" : ""}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {manualAlbums.length > 0 && (
               <div className="drawer-section">

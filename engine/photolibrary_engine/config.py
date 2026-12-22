@@ -118,6 +118,10 @@ class EngineRuntimeConfig(BaseModel):
         return self.cache_dir / "VideoPreviews"
 
     @property
+    def face_crops_dir(self) -> Path:
+        return self.cache_dir / "FaceCrops"
+
+    @property
     def ai_data_dir(self) -> Path:
         return self.app_data_root / "AI_Data"
 
@@ -157,6 +161,7 @@ class EngineRuntimeConfig(BaseModel):
             self.backups_dir,
             self.thumbnails_dir,
             self.video_previews_dir,
+            self.face_crops_dir,
             self.models_dir,
             self.vectors_dir,
             self.biometrics_dir,

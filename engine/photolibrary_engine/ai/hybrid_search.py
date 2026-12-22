@@ -72,9 +72,14 @@ _STOP_FILLER_WORDS: frozenset[str] = frozenset(
         "my",
         "show",
         "find",
+        "with",
+        "and",
         "di",
         "dari",
         "pada",
+        "dengan",
+        "bersama",
+        "dan",
     }
 )
 
@@ -95,6 +100,8 @@ class ParsedQuery:
     source_id: str | None = None
     source_name: str | None = None
     location_term: str | None = None
+    person_ids: list[str] = field(default_factory=list)
+    person_labels: list[str] = field(default_factory=list)
     date_from: str | None = None
     date_to: str | None = None
     date_label: str | None = None
@@ -137,6 +144,7 @@ def parse_natural_query(
     *,
     known_sources: list[tuple[str, str]],  # [(id, name)]
     known_locations: list[str],  # Distinct geo_city / geo_state / geo_country strings
+    known_people: list[tuple[str, str, bool]] | None = None,  # [(id, display_name, is_self)]
     today: date | None = None,
 ) -> ParsedQuery:
     """Parse natural-language dates, locations, sources, media types, and visual residual."""
@@ -256,7 +264,39 @@ def parse_natural_query(
             working = working[: match.start()] + " " + working[match.end() :]
             break
 
-    # 6. Clean dangling leading/trailing prepositions to obtain crisp visual residual
+    # 6. Known named people & self-profile ("me", "my", "saya", "aku")
+    people_list = known_people or []
+    self_person = next((p for p in people_list if p[2]), None)
+    if self_person is not None:
+        self_re = re.compile(
+            r"\b(?:with\s+|and\s+|dengan\s+)?(me|myself|saya|aku)\b",
+            re.IGNORECASE,
+        )
+        if match := self_re.search(working):
+            pid, pname, _ = self_person
+            if pid not in parsed.person_ids:
+                parsed.person_ids.append(pid)
+                parsed.person_labels.append(f"{pname} (Me)" if pname and pname != "Me" else "Me")
+            working = working[: match.start()] + " " + working[match.end() :]
+
+    named_people = sorted(
+        [(pid, pname.strip()) for pid, pname, _ in people_list if pname and pname.strip()],
+        key=lambda pair: len(pair[1]),
+        reverse=True,
+    )
+    for pid, pname in named_people:
+        if pid in parsed.person_ids:
+            continue
+        p_re = re.compile(
+            rf"\b(?:with\s+|and\s+|of\s+|dengan\s+|bersama\s+)?{re.escape(pname)}\b",
+            re.IGNORECASE,
+        )
+        if match := p_re.search(working):
+            parsed.person_ids.append(pid)
+            parsed.person_labels.append(pname)
+            working = working[: match.start()] + " " + working[match.end() :]
+
+    # 7. Clean dangling leading/trailing prepositions to obtain crisp visual residual
     tokens = [tok for tok in re.split(r"\s+", working.strip()) if tok]
     while tokens and tokens[0].lower() in _STOP_FILLER_WORDS:
         tokens.pop(0)
@@ -265,6 +305,8 @@ def parse_natural_query(
     parsed.visual_query = " ".join(tokens)
 
     # Assemble UI filter chips
+    for plabel in parsed.person_labels:
+        parsed.chips.append(ParsedChip("person", f"Person: {plabel}", plabel))
     if parsed.media_type:
         parsed.chips.append(
             ParsedChip("media_type", f"Type: {parsed.media_type.title()}", parsed.media_type)
@@ -303,7 +345,9 @@ class HybridSearchEngine:
         self._vector_store = vector_store
         self._embedder = embedder
 
-    def _load_parser_vocab(self) -> tuple[list[tuple[str, str]], list[str]]:
+    def _load_parser_vocab(
+        self,
+    ) -> tuple[list[tuple[str, str]], list[str], list[tuple[str, str, bool]]]:
         with self._db.connection() as conn:
             sources = [
                 (str(r["id"]), str(r["name"]))
@@ -316,12 +360,22 @@ class HybridSearchEngine:
                 WHERE availability IN ('available', 'offline') AND is_hidden = 0;
                 """
             ).fetchall()
+            people_rows = conn.execute(
+                """
+                SELECT id, COALESCE(display_name, '') AS display_name, is_self
+                FROM people
+                WHERE is_hidden = 0 AND (display_name IS NOT NULL OR is_self = 1);
+                """
+            ).fetchall()
         locations: list[str] = []
         for row in loc_rows:
             for col in ("geo_city", "geo_state", "geo_country", "geo_locality"):
                 if row[col]:
                     locations.append(str(row[col]))
-        return sources, locations
+        people = [
+            (str(r["id"]), str(r["display_name"]), bool(r["is_self"])) for r in people_rows
+        ]
+        return sources, locations, people
 
     def search(
         self,
@@ -335,10 +389,18 @@ class HybridSearchEngine:
 
         t0 = time.perf_counter()
         disabled = disabled_kinds or set()
-        sources, locations = self._load_parser_vocab()
-        parsed = parse_natural_query(query, known_sources=sources, known_locations=locations)
+        sources, locations, people = self._load_parser_vocab()
+        parsed = parse_natural_query(
+            query,
+            known_sources=sources,
+            known_locations=locations,
+            known_people=people,
+        )
 
         # Apply user chip dismissals
+        if "person" in disabled:
+            parsed.person_ids = []
+            parsed.person_labels = []
         if "media_type" in disabled:
             parsed.media_type = None
         if "favorites" in disabled:
@@ -378,6 +440,13 @@ class HybridSearchEngine:
         if parsed.date_from and parsed.date_to:
             where_clauses.append("m.captured_at_utc >= ? AND m.captured_at_utc <= ?")
             params.extend([parsed.date_from, parsed.date_to])
+        for pid in parsed.person_ids:
+            where_clauses.append(
+                "EXISTS (SELECT 1 FROM face_detections fd "
+                "WHERE fd.media_id = m.id AND fd.person_id = ? "
+                "AND fd.assignment_source != 'user_ignored')"
+            )
+            params.append(pid)
 
         where_sql = " AND ".join(where_clauses)
         with self._db.connection() as conn:
@@ -414,6 +483,8 @@ class HybridSearchEngine:
         )
 
         struct_reasons: list[str] = []
+        for plabel in parsed.person_labels:
+            struct_reasons.append(f"Person: {plabel}")
         if parsed.location_term:
             struct_reasons.append(f"Place: {parsed.location_term}")
         if parsed.date_label:

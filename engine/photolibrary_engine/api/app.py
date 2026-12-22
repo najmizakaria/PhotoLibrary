@@ -14,6 +14,8 @@ from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from .. import __version__
+from ..ai.biometric_store import BiometricStore
+from ..ai.faces import FaceAnalyzer
 from ..ai.hybrid_search import HybridSearchEngine
 from ..ai.ocr import LocalOcrEngine
 from ..ai.siglip2 import SIGLIP2_EMBED_DIM, Siglip2Embedder
@@ -64,11 +66,16 @@ def create_app(
             index_path=config.vectors_dir / "image_embeddings.usearch",
             ndim=SIGLIP2_EMBED_DIM,
         )
+        biometric_store = BiometricStore(config.biometrics_dir)
         siglip_embedder = Siglip2Embedder(
             config.models_dir,
             max_cpu_threads=settings.max_worker_threads,
         )
         ocr_engine = LocalOcrEngine(max_cpu_threads=settings.max_worker_threads)
+        face_analyzer = FaceAnalyzer(
+            config.models_dir,
+            max_cpu_threads=settings.max_worker_threads,
+        )
         hybrid_search = HybridSearchEngine(
             db=db_manager,
             vector_store=vector_store,
@@ -78,9 +85,12 @@ def create_app(
             db=db_manager,
             repository=repository,
             thumbnails_dir=config.thumbnails_dir,
+            face_crops_dir=config.face_crops_dir,
             vector_store=vector_store,
+            biometric_store=biometric_store,
             embedder=siglip_embedder,
             ocr_engine=ocr_engine,
+            face_analyzer=face_analyzer,
             event_hub=event_hub,
             get_settings=lambda: app.state.settings,
         )
@@ -91,8 +101,10 @@ def create_app(
         app.state.repository = repository
         app.state.sync_manager = sync_manager
         app.state.vector_store = vector_store
+        app.state.biometric_store = biometric_store
         app.state.siglip_embedder = siglip_embedder
         app.state.ocr_engine = ocr_engine
+        app.state.face_analyzer = face_analyzer
         app.state.hybrid_search = hybrid_search
         app.state.ai_manager = ai_manager
         app.state.settings_store = settings_store

@@ -9,6 +9,7 @@ import type {
   DuplicateScanResult,
   EngineEvent,
   EngineStatus,
+  FaceDetection,
   FolderPickResult,
   HybridSearchResponse,
   ImportExecuteResult,
@@ -19,6 +20,7 @@ import type {
   MediaPatch,
   MediaSource,
   MediaType,
+  Person,
   SmartAlbumFilter,
   SourceType,
   SyncStatus,
@@ -77,6 +79,10 @@ export function mediaThumbUrl(mediaId: string, size: "sm" | "md"): string {
 
 export function mediaOriginalUrl(mediaId: string): string {
   return `/api/v1/media/${encodeURIComponent(mediaId)}/original`;
+}
+
+export function faceCropUrl(faceId: string): string {
+  return `/api/v1/faces/${encodeURIComponent(faceId)}/crop`;
 }
 
 export const engineApi = {
@@ -145,6 +151,7 @@ export const engineApi = {
     favorites_only?: boolean;
     show_hidden?: boolean;
     album_id?: string | null;
+    person_id?: string | null;
     geo_state?: string | null;
     camera?: string | null;
   }): Promise<MediaListResponse> {
@@ -158,6 +165,7 @@ export const engineApi = {
     if (params.favorites_only) query.set("favorites_only", "true");
     if (params.show_hidden) query.set("show_hidden", "true");
     if (params.album_id) query.set("album_id", params.album_id);
+    if (params.person_id) query.set("person_id", params.person_id);
     if (params.geo_state) query.set("geo_state", params.geo_state);
     if (params.camera) query.set("camera", params.camera);
     const qs = query.toString();
@@ -336,6 +344,88 @@ export const engineApi = {
     return requestJson<HybridSearchResponse>("/api/v1/search/hybrid", {
       method: "POST",
       body: JSON.stringify(input),
+    });
+  },
+
+  // --- People & Biometric Governance (Milestone 4) ---
+
+  listPeople(includeHidden = false): Promise<Person[]> {
+    const qs = includeHidden ? "?include_hidden=true" : "";
+    return requestJson<Person[]>(`/api/v1/people${qs}`);
+  },
+
+  updatePerson(
+    personId: string,
+    patch: {
+      display_name?: string | null;
+      is_self?: boolean;
+      is_hidden?: boolean;
+      cover_face_id?: string | null;
+    },
+  ): Promise<Person> {
+    return requestJson<Person>(`/api/v1/people/${encodeURIComponent(personId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    });
+  },
+
+  listPersonFaces(personId: string): Promise<FaceDetection[]> {
+    return requestJson<FaceDetection[]>(
+      `/api/v1/people/${encodeURIComponent(personId)}/faces`,
+    );
+  },
+
+  mergePeople(targetPersonId: string, sourcePersonIds: string[]): Promise<Person> {
+    return requestJson<Person>("/api/v1/people/merge", {
+      method: "POST",
+      body: JSON.stringify({
+        target_person_id: targetPersonId,
+        source_person_ids: sourcePersonIds,
+      }),
+    });
+  },
+
+  detachFaces(
+    personId: string,
+    faceIds: string[],
+    targetPersonId?: string | null,
+  ): Promise<Person> {
+    return requestJson<Person>(
+      `/api/v1/people/${encodeURIComponent(personId)}/detach-faces`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          face_ids: faceIds,
+          target_person_id: targetPersonId ?? null,
+        }),
+      },
+    );
+  },
+
+  ignoreFaces(faceIds: string[]): Promise<{ ignored_count: number }> {
+    return requestJson<{ ignored_count: number }>("/api/v1/faces/ignore", {
+      method: "POST",
+      body: JSON.stringify({ face_ids: faceIds }),
+    });
+  },
+
+  reclusterPeople(): Promise<{
+    faces_considered: number;
+    assigned_to_existing: number;
+    new_people_created: number;
+    total_people: number;
+  }> {
+    return requestJson("/api/v1/people/recluster", { method: "POST" });
+  },
+
+  purgeBiometrics(): Promise<{
+    faces_deleted: number;
+    people_deleted: number;
+    crops_deleted: number;
+  }> {
+    return requestJson("/api/v1/people/purge-biometrics", {
+      method: "POST",
+      body: JSON.stringify({ confirm: true }),
     });
   },
 
