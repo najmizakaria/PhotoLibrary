@@ -2,8 +2,13 @@ import type {
   EngineEvent,
   EngineStatus,
   FolderPickResult,
+  MediaDetail,
+  MediaListResponse,
   MediaSource,
+  MediaType,
   SourceType,
+  SyncStatus,
+  TimelineBucket,
   UserSettings,
 } from "./types";
 
@@ -52,6 +57,14 @@ async function requestJson<T>(
   return (text ? JSON.parse(text) : undefined) as T;
 }
 
+export function mediaThumbUrl(mediaId: string, size: "sm" | "md"): string {
+  return `/api/v1/media/${encodeURIComponent(mediaId)}/thumb/${size}`;
+}
+
+export function mediaOriginalUrl(mediaId: string): string {
+  return `/api/v1/media/${encodeURIComponent(mediaId)}/original`;
+}
+
 export const engineApi = {
   getStatus(): Promise<EngineStatus> {
     return requestJson<EngineStatus>("/api/v1/status");
@@ -83,6 +96,65 @@ export const engineApi = {
     return requestJson<void>(`/api/v1/sources/${encodeURIComponent(sourceId)}`, {
       method: "DELETE",
     });
+  },
+
+  startSync(sourceId?: string): Promise<SyncStatus> {
+    return requestJson<SyncStatus>("/api/v1/sync", {
+      method: "POST",
+      body: JSON.stringify(sourceId ? { source_id: sourceId } : {}),
+    });
+  },
+
+  pauseSync(): Promise<SyncStatus> {
+    return requestJson<SyncStatus>("/api/v1/sync/pause", { method: "POST" });
+  },
+
+  resumeSync(): Promise<SyncStatus> {
+    return requestJson<SyncStatus>("/api/v1/sync/resume", { method: "POST" });
+  },
+
+  cancelSync(): Promise<SyncStatus> {
+    return requestJson<SyncStatus>("/api/v1/sync/cancel", { method: "POST" });
+  },
+
+  getSyncStatus(): Promise<SyncStatus> {
+    return requestJson<SyncStatus>("/api/v1/sync/status");
+  },
+
+  listMedia(params: {
+    limit?: number;
+    offset?: number;
+    source_id?: string | null;
+    media_type?: MediaType | null;
+    year_month?: string | null;
+    search?: string | null;
+  }): Promise<MediaListResponse> {
+    const query = new URLSearchParams();
+    if (params.limit !== undefined) query.set("limit", String(params.limit));
+    if (params.offset !== undefined) query.set("offset", String(params.offset));
+    if (params.source_id) query.set("source_id", params.source_id);
+    if (params.media_type) query.set("media_type", params.media_type);
+    if (params.year_month) query.set("year_month", params.year_month);
+    if (params.search && params.search.trim()) query.set("search", params.search.trim());
+    const qs = query.toString();
+    return requestJson<MediaListResponse>(qs ? `/api/v1/media?${qs}` : "/api/v1/media");
+  },
+
+  listMediaBuckets(params: {
+    source_id?: string | null;
+    media_type?: MediaType | null;
+  }): Promise<TimelineBucket[]> {
+    const query = new URLSearchParams();
+    if (params.source_id) query.set("source_id", params.source_id);
+    if (params.media_type) query.set("media_type", params.media_type);
+    const qs = query.toString();
+    return requestJson<TimelineBucket[]>(
+      qs ? `/api/v1/media/buckets?${qs}` : "/api/v1/media/buckets",
+    );
+  },
+
+  getMediaDetail(mediaId: string): Promise<MediaDetail> {
+    return requestJson<MediaDetail>(`/api/v1/media/${encodeURIComponent(mediaId)}`);
   },
 
   pickFolder(): Promise<FolderPickResult> {

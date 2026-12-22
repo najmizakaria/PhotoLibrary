@@ -2,6 +2,15 @@ export type ResourceProfile = "quiet" | "balanced" | "turbo";
 export type SafeDeleteMode = "recycle_bin" | "quarantine";
 export type SourceType = "managed" | "external";
 export type SourceStatus = "online" | "offline" | "scanning";
+export type MediaType = "photo" | "video";
+export type MediaAvailability = "available" | "offline" | "missing" | "trashed";
+export type SyncRunState =
+  | "idle"
+  | "running"
+  | "paused"
+  | "cancelling"
+  | "completed"
+  | "failed";
 
 export interface CatalogSummary {
   schema_version: number;
@@ -10,6 +19,39 @@ export interface CatalogSummary {
   media_count: number;
   albums_count: number;
   people_count: number;
+}
+
+export interface SyncErrorItem {
+  source_name: string;
+  relative_path: string;
+  error: string;
+  ts: string;
+}
+
+export interface SyncStats {
+  sources_total: number;
+  sources_completed: number;
+  sources_offline: number;
+  current_source: string | null;
+  files_discovered: number;
+  files_processed: number;
+  unchanged: number;
+  added: number;
+  updated: number;
+  moved: number;
+  missing: number;
+  thumbnails_generated: number;
+  errors_count: number;
+  recent_errors: SyncErrorItem[];
+}
+
+export interface SyncStatus {
+  state: SyncRunState;
+  source_id: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  last_error: string | null;
+  stats: SyncStats;
 }
 
 export interface UserSettings {
@@ -29,6 +71,8 @@ export interface EngineStatus {
   database_path: string;
   thumbnails_dir: string;
   websocket_clients: number;
+  tools: Record<string, boolean>;
+  sync: SyncStatus;
   catalog: CatalogSummary;
   settings: UserSettings;
 }
@@ -41,10 +85,72 @@ export interface MediaSource {
   volume_label: string | null;
   root_path: string;
   status: SourceStatus;
+  media_count: number;
   last_scan_started_at: string | null;
   last_scan_completed_at: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface MediaItem {
+  id: string;
+  source_id: string;
+  source_name: string;
+  source_status: SourceStatus;
+  relative_path: string;
+  file_name: string;
+  extension: string;
+  media_type: MediaType;
+  size_bytes: number;
+  width: number | null;
+  height: number | null;
+  duration_ms: number | null;
+  captured_at_utc: string | null;
+  date_source: string;
+  thumbhash: string | null;
+  has_thumb_sm: boolean;
+  has_thumb_md: boolean;
+  is_favorite: boolean;
+  availability: MediaAvailability;
+  live_photo_group_id: string | null;
+}
+
+export interface MediaListResponse {
+  items: MediaItem[];
+  total: number;
+  limit: number;
+  offset: number;
+  has_more: boolean;
+}
+
+export interface TimelineBucket {
+  year_month: string;
+  count: number;
+}
+
+export interface MediaDetail extends MediaItem {
+  captured_tz_offset: string | null;
+  orientation: number;
+  gps_lat: number | null;
+  gps_lon: number | null;
+  geo_country: string | null;
+  geo_state: string | null;
+  geo_city: string | null;
+  geo_locality: string | null;
+  user_caption: string | null;
+  blur_score: number | null;
+  camera_make: string | null;
+  camera_model: string | null;
+  lens_model: string | null;
+  iso: number | null;
+  aperture: number | null;
+  shutter_speed: string | null;
+  focal_length: number | null;
+  video_codec: string | null;
+  audio_codec: string | null;
+  fps: number | null;
+  thumb_state: string;
+  last_error: string | null;
 }
 
 export interface EngineEvent {

@@ -15,6 +15,7 @@ interface OverviewViewProps {
   lastHeartbeatAt: string | null;
   busy: boolean;
   onRefresh: () => void;
+  onSyncAll: () => void;
 }
 
 export function OverviewView({
@@ -24,27 +25,41 @@ export function OverviewView({
   lastHeartbeatAt,
   busy,
   onRefresh,
+  onSyncAll,
 }: OverviewViewProps) {
-  const { catalog } = status;
+  const { catalog, tools } = status;
+  const isSyncActive =
+    status.sync.state === "running" || status.sync.state === "paused";
 
   return (
     <div className="page-container">
       <header className="page-header">
         <div>
-          <h1 className="page-title">Local PhotoLibrary</h1>
+          <h1 className="page-title">Library Overview</h1>
           <p className="page-subtitle">
-            Milestone 0 foundation active — local loopback engine connected over authenticated IPC.
+            Milestone 1 active — multi-source fast sync, sharded WebP cache, and unified timeline.
           </p>
         </div>
-        <button
-          type="button"
-          className="btn"
-          onClick={onRefresh}
-          disabled={busy}
-        >
-          <RefreshCw size={16} aria-hidden="true" />
-          Refresh Status
-        </button>
+        <div style={{ display: "flex", gap: 10 }}>
+          <button
+            type="button"
+            className="btn"
+            onClick={onRefresh}
+            disabled={busy}
+          >
+            <RefreshCw size={16} aria-hidden="true" />
+            Refresh
+          </button>
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={onSyncAll}
+            disabled={isSyncActive || catalog.sources_count === 0}
+          >
+            <RefreshCw size={16} className={isSyncActive ? "spin" : ""} aria-hidden="true" />
+            {isSyncActive ? "Syncing..." : "Sync Library"}
+          </button>
+        </div>
       </header>
 
       <section className="metrics-grid" aria-label="Library summary">
@@ -55,7 +70,7 @@ export function OverviewView({
         </article>
         <article className="metric-card">
           <ImageIcon size={22} className="metric-icon" aria-hidden="true" />
-          <div className="metric-value">{catalog.media_count}</div>
+          <div className="metric-value">{catalog.media_count.toLocaleString()}</div>
           <div className="metric-label">Indexed Media</div>
         </article>
         <article className="metric-card">
@@ -93,6 +108,14 @@ export function OverviewView({
             <span className="kv-key">SQLite Catalog</span>
             <span className="kv-value">
               Schema v{catalog.schema_version} • Journal: {catalog.journal_mode.toUpperCase()} • FTS5 Ready
+            </span>
+          </div>
+          <div className="kv-row">
+            <span className="kv-key">Media Helpers</span>
+            <span className="kv-value">
+              HEIF/iPhone: {tools.heif_pillow ? "Ready" : "Unavailable"} • FFmpeg:{" "}
+              {tools.ffmpeg ? "Detected" : "Optional (not on PATH)"} • ExifTool:{" "}
+              {tools.exiftool ? "Detected" : "Optional (Pillow EXIF active)"}
             </span>
           </div>
           <div className="kv-row">

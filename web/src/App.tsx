@@ -12,12 +12,43 @@ import {
   Users,
 } from "lucide-react";
 import { engineApi } from "./api/client";
-import type { EngineStatus, MediaSource, SourceType, UserSettings } from "./api/types";
+import type {
+  EngineStatus,
+  MediaSource,
+  SourceType,
+  SyncStatus,
+  UserSettings,
+} from "./api/types";
 import { OverviewView } from "./components/OverviewView";
+import { PhotosView } from "./components/PhotosView";
 import { SettingsView } from "./components/SettingsView";
 import { SourcesView } from "./components/SourcesView";
 
-type TabId = "overview" | "sources" | "settings";
+type TabId = "photos" | "sources" | "overview" | "settings";
+
+const EMPTY_SYNC: SyncStatus = {
+  state: "idle",
+  source_id: null,
+  started_at: null,
+  finished_at: null,
+  last_error: null,
+  stats: {
+    sources_total: 0,
+    sources_completed: 0,
+    sources_offline: 0,
+    current_source: null,
+    files_discovered: 0,
+    files_processed: 0,
+    unchanged: 0,
+    added: 0,
+    updated: 0,
+    moved: 0,
+    missing: 0,
+    thumbnails_generated: 0,
+    errors_count: 0,
+    recent_errors: [],
+  },
+};
 
 function getInitialTheme(): "light" | "dark" {
   const saved = window.localStorage.getItem("photolibrary-theme");
@@ -26,10 +57,12 @@ function getInitialTheme(): "light" | "dark" {
 }
 
 export function App() {
-  const [tab, setTab] = useState<TabId>("overview");
+  const [tab, setTab] = useState<TabId>("photos");
   const [theme, setTheme] = useState<"light" | "dark">(getInitialTheme);
   const [status, setStatus] = useState<EngineStatus | null>(null);
   const [sources, setSources] = useState<MediaSource[]>([]);
+  const [sync, setSync] = useState<SyncStatus>(EMPTY_SYNC);
+  const [refreshSignal, setRefreshSignal] = useState(0);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -53,6 +86,7 @@ export function App() {
         engineApi.listSources(),
       ]);
       setStatus(nextStatus);
+      setSync(nextStatus.sync);
       setSources(nextSources);
       setError(null);
     } catch (err) {
@@ -70,6 +104,15 @@ export function App() {
         setLastEventType(event.type);
         if (event.type === "engine.heartbeat" || event.type === "engine.connected") {
           setLastHeartbeatAt(event.ts ?? new Date().toISOString());
+        } else if (event.type.startsWith("sync.")) {
+          const nextSync = event.payload as unknown as SyncStatus;
+          if (nextSync && nextSync.state) {
+            setSync(nextSync);
+          }
+          if (event.type === "sync.completed" || event.type === "sync.failed") {
+            void loadAll();
+            setRefreshSignal((prev) => prev + 1);
+          }
         }
       },
       (connected) => setWsConnected(connected),
@@ -80,6 +123,36 @@ export function App() {
   const handleTabChange = (next: TabId) => {
     setTab(next);
     setFeedback(null);
+  };
+
+  const handleStartSync = async (sourceId?: string) => {
+    try {
+      const next = await engineApi.startSync(sourceId);
+      setSync(next);
+      if (tab === "sources") {
+        setTab("photos");
+      }
+    } catch (err) {
+      setFeedback({
+        kind: "error",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
+  const handlePauseSync = async () => {
+    const next = await engineApi.pauseSync();
+    setSync(next);
+  };
+
+  const handleResumeSync = async () => {
+    const next = await engineApi.resumeSync();
+    setSync(next);
+  };
+
+  const handleCancelSync = async () => {
+    const next = await engineApi.cancelSync();
+    setSync(next);
   };
 
   const handleRegisterSource = async (input: {
@@ -94,7 +167,7 @@ export function App() {
       await loadAll();
       setFeedback({
         kind: "success",
-        text: `Registered source "${input.name}" (originals stay read-only).`,
+        text: `Registered source "${input.name}" (originals stay read-only). Click Sync to index its media.`,
       });
       return true;
     } catch (err) {
@@ -182,15 +255,18 @@ export function App() {
         </div>
 
         <nav className="nav-section">
-          <div className="nav-section-label">Workspace</div>
+          <div className="nav-section-label">Library</div>
           <button
             type="button"
             className="nav-button"
-            aria-current={tab === "overview" ? "page" : undefined}
-            onClick={() => handleTabChange("overview")}
+            aria-current={tab === "photos" ? "page" : undefined}
+            onClick={() => handleTabChange("photos")}
           >
-            <LayoutDashboard size={18} aria-hidden="true" />
-            Overview
+            <ImageIcon size={18} aria-hidden="true" />
+            Photos
+            {status && (
+              <span className="nav-pill">{status.catalog.media_count.toLocaleString()}</span>
+            )}
           </button>
           <button
             type="button"
@@ -205,6 +281,15 @@ export function App() {
           <button
             type="button"
             className="nav-button"
+            aria-current={tab === "overview" ? "page" : undefined}
+            onClick={() => handleTabChange("overview")}
+          >
+            <LayoutDashboard size={18} aria-hidden="true" />
+            Overview
+          </button>
+          <button
+            type="button"
+            className="nav-button"
             aria-current={tab === "settings" ? "page" : undefined}
             onClick={() => handleTabChange("settings")}
           >
@@ -215,11 +300,6 @@ export function App() {
 
         <nav className="nav-section" aria-label="Upcoming milestones">
           <div className="nav-section-label">Coming Next</div>
-          <button type="button" className="nav-button" disabled>
-            <ImageIcon size={18} aria-hidden="true" />
-            Photos
-            <span className="nav-pill">M1</span>
-          </button>
           <button type="button" className="nav-button" disabled>
             <Search size={18} aria-hidden="true" />
             AI Search
@@ -270,7 +350,7 @@ export function App() {
         </div>
       </aside>
 
-      <main className="main-content">
+      <main className={`main-content ${tab === "photos" ? "main-content-gallery" : ""}`}>
         {loading ? (
           <div className="page-container">
             <div className="card empty-state">Connecting to local PhotoLibrary engine...</div>
@@ -289,6 +369,30 @@ export function App() {
           </div>
         ) : status ? (
           <>
+            {tab === "photos" && (
+              <PhotosView
+                sources={sources}
+                sync={sync}
+                refreshSignal={refreshSignal}
+                onStartSync={(srcId) => void handleStartSync(srcId)}
+                onPauseSync={() => void handlePauseSync()}
+                onResumeSync={() => void handleResumeSync()}
+                onCancelSync={() => void handleCancelSync()}
+                onGoToSources={() => handleTabChange("sources")}
+              />
+            )}
+            {tab === "sources" && (
+              <SourcesView
+                sources={sources}
+                sync={sync}
+                busy={busy}
+                feedback={feedback}
+                onRegister={handleRegisterSource}
+                onUnregister={handleUnregisterSource}
+                onPickFolder={handlePickFolder}
+                onSyncSource={(srcId) => void handleStartSync(srcId)}
+              />
+            )}
             {tab === "overview" && (
               <OverviewView
                 status={status}
@@ -297,16 +401,7 @@ export function App() {
                 lastHeartbeatAt={lastHeartbeatAt}
                 busy={busy}
                 onRefresh={() => void loadAll()}
-              />
-            )}
-            {tab === "sources" && (
-              <SourcesView
-                sources={sources}
-                busy={busy}
-                feedback={feedback}
-                onRegister={handleRegisterSource}
-                onUnregister={handleUnregisterSource}
-                onPickFolder={handlePickFolder}
+                onSyncAll={() => void handleStartSync()}
               />
             )}
             {tab === "settings" && (

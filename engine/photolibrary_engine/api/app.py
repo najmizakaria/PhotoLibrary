@@ -18,6 +18,7 @@ from ..auth import SESSION_COOKIE_NAME, verify_bearer_token
 from ..config import EngineRuntimeConfig, SettingsStore
 from ..db import CatalogRepository, DatabaseManager, run_migrations
 from ..events import EventHub
+from ..jobs import SyncManager
 from ..logging_setup import configure_logging
 from .routes import router
 
@@ -49,11 +50,17 @@ def create_app(
         settings = settings_store.load()
         event_hub = EventHub()
         repository = CatalogRepository(db_manager)
+        sync_manager = SyncManager(
+            db=db_manager,
+            thumbnails_dir=config.thumbnails_dir,
+            event_hub=event_hub,
+        )
 
         app.state.config = config
         app.state.logger = logger
         app.state.db = db_manager
         app.state.repository = repository
+        app.state.sync_manager = sync_manager
         app.state.settings_store = settings_store
         app.state.settings = settings
         app.state.event_hub = event_hub
@@ -94,6 +101,7 @@ def create_app(
                 await heartbeat_task
             except asyncio.CancelledError:
                 pass
+            await sync_manager.shutdown()
             db_manager.checkpoint_and_close()
             logger.info("PhotoLibrary engine shut down cleanly.")
 

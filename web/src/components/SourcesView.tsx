@@ -1,9 +1,10 @@
 import { useState, type FormEvent } from "react";
-import { Folder, FolderOpen, FolderPlus, HardDrive, Trash2 } from "lucide-react";
-import type { MediaSource, SourceType } from "../api/types";
+import { Folder, FolderOpen, FolderPlus, HardDrive, RefreshCw, Trash2 } from "lucide-react";
+import type { MediaSource, SourceType, SyncStatus } from "../api/types";
 
 interface SourcesViewProps {
   sources: MediaSource[];
+  sync: SyncStatus;
   busy: boolean;
   feedback: { kind: "success" | "error"; text: string } | null;
   onRegister: (input: {
@@ -13,20 +14,26 @@ interface SourcesViewProps {
   }) => Promise<boolean>;
   onUnregister: (source: MediaSource) => Promise<void>;
   onPickFolder: () => Promise<string | null>;
+  onSyncSource: (sourceId?: string) => void;
 }
 
 export function SourcesView({
   sources,
+  sync,
   busy,
   feedback,
   onRegister,
   onUnregister,
   onPickFolder,
+  onSyncSource,
 }: SourcesViewProps) {
   const [name, setName] = useState("");
   const [sourceType, setSourceType] = useState<SourceType>("managed");
   const [rootPath, setRootPath] = useState("");
   const [picking, setPicking] = useState(false);
+
+  const isSyncActive =
+    sync.state === "running" || sync.state === "paused" || sync.state === "cancelling";
 
   const handleBrowse = async () => {
     setPicking(true);
@@ -70,6 +77,17 @@ export function SourcesView({
             Originals are indexed in place and never modified or duplicated.
           </p>
         </div>
+        {sources.length > 0 && (
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => onSyncSource()}
+            disabled={isSyncActive}
+          >
+            <RefreshCw size={15} className={isSyncActive ? "spin" : ""} aria-hidden="true" />
+            {isSyncActive ? "Syncing..." : "Sync All Sources"}
+          </button>
+        )}
       </header>
 
       <section className="card" aria-labelledby="add-source-heading">
@@ -77,8 +95,8 @@ export function SourcesView({
           Register Source Folder
         </h2>
         <p className="card-subtitle">
-          Pick any folder on your HDD or removable USB drive. Disconnected drives stay visible as
-          OFFLINE until reconnected.
+          Pick any folder on your HDD or removable USB drive. External drives are tracked by
+          Windows Volume GUID so drive-letter swaps never break links.
         </p>
 
         <form className="form-grid" onSubmit={handleSubmit}>
@@ -184,25 +202,51 @@ export function SourcesView({
                       <div className="source-heading">
                         <span>{source.name}</span>
                         <span className={`pill ${online ? "pill-online" : "pill-offline"}`}>
-                          {online ? "ONLINE" : "OFFLINE"}
+                          {source.status.toUpperCase()}
                         </span>
-                        <span className="nav-pill">{source.source_type}</span>
+                        <span className="nav-pill">
+                          {source.media_count.toLocaleString()} item(s)
+                        </span>
+                        {source.volume_label && (
+                          <span className="nav-pill">Vol: {source.volume_label}</span>
+                        )}
                       </div>
                       <div className="source-path">{source.root_path}</div>
+                      {source.last_scan_completed_at && (
+                        <div className="source-meta">
+                          Last synced:{" "}
+                          {new Date(source.last_scan_completed_at).toLocaleString()}
+                        </div>
+                      )}
                     </div>
                   </div>
 
-                  <button
-                    type="button"
-                    className="btn btn-danger-ghost"
-                    onClick={() => onUnregister(source)}
-                    disabled={busy}
-                    aria-label={`Unregister ${source.name}`}
-                    title="Unregister source (keeps original files untouched)"
-                  >
-                    <Trash2 size={16} aria-hidden="true" />
-                    Unregister
-                  </button>
+                  <div className="source-actions">
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => onSyncSource(source.id)}
+                      disabled={isSyncActive}
+                    >
+                      <RefreshCw size={14} aria-hidden="true" />
+                      Sync
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-danger-ghost"
+                      onClick={() => onUnregister(source)}
+                      disabled={busy || source.media_count > 0}
+                      aria-label={`Unregister ${source.name}`}
+                      title={
+                        source.media_count > 0
+                          ? "Sources with indexed media stay protected from accidental removal"
+                          : "Unregister source (keeps original files untouched)"
+                      }
+                    >
+                      <Trash2 size={15} aria-hidden="true" />
+                      Unregister
+                    </button>
+                  </div>
                 </article>
               );
             })}
