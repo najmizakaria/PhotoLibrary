@@ -524,6 +524,17 @@ class PurgeBiometricsResponse(BaseModel):
     crops_deleted: int
 
 
+class ClearPersonNamesRequest(BaseModel):
+    confirm: bool = Field(
+        description="Must be explicitly true to clear all saved person names and 'Me' markers."
+    )
+
+
+class ClearPersonNamesResponse(BaseModel):
+    names_cleared: int
+    empty_removed: int
+
+
 # --- Milestone 5: Memories & Auto-Collections ---
 
 

@@ -65,8 +65,9 @@ export function PeopleView({
   const [mergeMode, setMergeMode] = useState(false);
   const [selectedPersonIds, setSelectedPersonIds] = useState<string[]>([]);
 
-  // Purge confirmation
+  // Purge & clear-names confirmations
   const [confirmPurge, setConfirmPurge] = useState(false);
+  const [confirmClearNames, setConfirmClearNames] = useState(false);
 
   // Selected person detail + split mode
   const [selectedPerson, setSelectedPerson] = useState<Person | null>(null);
@@ -504,6 +505,57 @@ export function PeopleView({
     }
   };
 
+  const handleClearAllNames = async () => {
+    setBusy(true);
+    setMessage(null);
+    try {
+      const res = await engineApi.clearAllPersonNames();
+      setConfirmClearNames(false);
+      setSelectedPerson(null);
+      setPersonFaces([]);
+      await loadPeople();
+      onLibraryChanged();
+      setMessage({
+        kind: "success",
+        text: `Cleared ${res.names_cleared} saved name(s) and removed ${res.empty_removed} empty ghost group(s). All scanned faces were preserved.`,
+      });
+    } catch (err) {
+      setMessage({ kind: "error", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRemovePersonName = async () => {
+    if (!selectedPerson) return;
+    setBusy(true);
+    setMessage(null);
+    try {
+      if (selectedPerson.photo_count === 0) {
+        await engineApi.deleteEmptyPerson(selectedPerson.id);
+        setSelectedPerson(null);
+        setPersonFaces([]);
+        await loadPeople();
+        onLibraryChanged();
+        setMessage({ kind: "success", text: "Removed empty 0-photo person record." });
+      } else {
+        const updated = await engineApi.updatePerson(selectedPerson.id, {
+          display_name: null,
+          is_self: false,
+        });
+        setSelectedPerson(updated);
+        setNameDraft("");
+        await loadPeople();
+        onLibraryChanged();
+        setMessage({ kind: "success", text: "Cleared saved name (all faces kept)." });
+      }
+    } catch (err) {
+      setMessage({ kind: "error", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const job = aiOverview?.job;
   const isFaceJobActive =
     job &&
@@ -589,6 +641,24 @@ export function PeopleView({
             <button type="submit" className="btn btn-primary" disabled={busy}>
               Save Name
             </button>
+            {(selectedPerson.display_name ||
+              selectedPerson.is_self ||
+              selectedPerson.photo_count === 0) && (
+              <button
+                type="button"
+                className="btn btn-danger-ghost"
+                disabled={busy}
+                onClick={() => void handleRemovePersonName()}
+                title={
+                  selectedPerson.photo_count === 0
+                    ? "Delete this empty 0-photo person card"
+                    : "Clear this person's saved name without deleting any scanned faces"
+                }
+              >
+                <X size={15} aria-hidden="true" />
+                {selectedPerson.photo_count === 0 ? "Delete Empty" : "Remove Name"}
+              </button>
+            )}
             <button
               type="button"
               className={`btn ${selectedPerson.is_self ? "btn-primary" : ""}`}
@@ -1000,6 +1070,37 @@ export function PeopleView({
                 <EyeOff size={14} aria-hidden="true" />
                 {includeHidden ? "Showing Hidden" : "Show Hidden"}
               </button>
+
+              {confirmClearNames ? (
+                <div className="confirm-row">
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-danger"
+                    disabled={busy}
+                    onClick={() => void handleClearAllNames()}
+                  >
+                    Confirm Clear All Names
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => setConfirmClearNames(false)}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={busy}
+                  onClick={() => setConfirmClearNames(true)}
+                  title="Remove all saved person names & 'Me' markers and clean 0-photo ghost people (keeps all scanned faces)"
+                >
+                  <X size={14} aria-hidden="true" />
+                  Clear All Names
+                </button>
+              )}
             </div>
 
             <div>

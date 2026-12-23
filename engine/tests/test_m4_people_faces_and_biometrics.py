@@ -604,3 +604,117 @@ def test_real_insightface_onnx_sessions_if_present(tmp_path: Path) -> None:
     finally:
         analyzer.unload()
         assert analyzer.provider_used == "unloaded"
+
+
+def test_ghost_people_auto_pruned_and_clear_all_names_preserves_faces(
+    client: TestClient,
+    auth_headers: dict[str, str],
+    tmp_path: Path,
+) -> None:
+    from photolibrary_engine.scanner.sync import SyncEngine
+
+    # Create two separate sources: OldDrive (will be unregistered) and NewHDD (stays registered)
+    old_dir = tmp_path / "Originals" / "OldDrive"
+    new_dir = tmp_path / "Originals" / "NewHDD"
+    old_dir.mkdir(parents=True)
+    new_dir.mkdir(parents=True)
+    Image.new("RGB", (320, 240), color=(40, 80, 120)).save(old_dir / "old1.jpg", format="JPEG")
+    Image.new("RGB", (320, 240), color=(90, 130, 70)).save(new_dir / "new1.jpg", format="JPEG")
+
+    s_old = client.post(
+        "/api/v1/sources",
+        headers=auth_headers,
+        json={"name": "OldDrive", "source_type": "managed", "root_path": str(old_dir)},
+    ).json()["id"]
+    s_new = client.post(
+        "/api/v1/sources",
+        headers=auth_headers,
+        json={"name": "NewHDD", "source_type": "external", "root_path": str(new_dir)},
+    ).json()["id"]
+
+    SyncEngine(
+        db=client.app.state.db,
+        thumbnails_dir=client.app.state.config.thumbnails_dir,
+    ).sync_sources()
+
+    items = client.get("/api/v1/media", headers=auth_headers).json()["items"]
+    by_name = {i["file_name"]: i["id"] for i in items}
+
+    _insert_face(client, media_id=by_name["old1.jpg"], embedding=_unit_vec(701))
+    _insert_face(client, media_id=by_name["new1.jpg"], embedding=_unit_vec(702))
+
+    rec = client.post("/api/v1/people/recluster", headers=auth_headers)
+    assert rec.status_code == 200
+    people = client.get("/api/v1/people", headers=auth_headers).json()
+    assert len(people) == 2
+
+    # Name both people (marking one as "Me")
+    p_old = next(
+        p for p in people
+        if client.get(f"/api/v1/people/{p['id']}/faces", headers=auth_headers).json()[0]["media_id"]
+        == by_name["old1.jpg"]
+    )
+    p_new = next(p for p in people if p["id"] != p_old["id"])
+    assert client.patch(
+        f"/api/v1/people/{p_old['id']}",
+        headers=auth_headers,
+        json={"display_name": "Adam Danish"},
+    ).status_code == 200
+    assert client.patch(
+        f"/api/v1/people/{p_new['id']}",
+        headers=auth_headers,
+        json={"display_name": "Najmi", "is_self": True},
+    ).status_code == 200
+
+    # Mark NewHDD temporarily offline and unregister OldDrive:
+    # OldDrive's 0-photo ghost ("Adam Danish") must be auto-pruned,
+    # while offline NewHDD's person ("Najmi") MUST remain intact!
+    with client.app.state.db.transaction() as conn:
+        conn.execute(
+            "UPDATE media_items SET availability = 'offline' WHERE source_id = ?;",
+            (s_new,),
+        )
+    unreg = client.delete(f"/api/v1/sources/{s_old}?force=true", headers=auth_headers)
+    assert unreg.status_code == 204
+
+    people_after_unreg = client.get("/api/v1/people", headers=auth_headers).json()
+    assert [p["display_name"] for p in people_after_unreg] == ["Najmi"]
+    assert people_after_unreg[0]["photo_count"] == 1
+
+    # Also inject a pre-existing 0-photo ghost row directly to test cleanup via clear-names
+    ghost_id = str(uuid.uuid4())
+    now = datetime.now(UTC).isoformat()
+    with client.app.state.db.transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO people (id, display_name, is_self, is_hidden, created_at, updated_at)
+            VALUES (?, 'Legacy Ghost', 0, 0, ?, ?);
+            """,
+            (ghost_id, now, now),
+        )
+
+    # Deleting a person who still has photos must be rejected with 409
+    assert client.delete(f"/api/v1/people/{p_new['id']}", headers=auth_headers).status_code == 409
+
+    # Clear All Names clears "Najmi" + is_self, removes Legacy Ghost, clears FTS, keeps faces!
+    cleared = client.post(
+        "/api/v1/people/clear-names",
+        headers=auth_headers,
+        json={"confirm": True},
+    )
+    assert cleared.status_code == 200
+    assert cleared.json()["names_cleared"] == 2
+    assert cleared.json()["empty_removed"] == 1
+
+    people_final = client.get("/api/v1/people", headers=auth_headers).json()
+    assert len(people_final) == 1
+    assert people_final[0]["display_name"] is None
+    assert people_final[0]["is_self"] is False
+    assert people_final[0]["face_count"] == 1
+
+    with client.app.state.db.connection() as conn:
+        fts_people = [
+            str(r["people_text"])
+            for r in conn.execute("SELECT people_text FROM media_fts;").fetchall()
+        ]
+    assert all(text == "" for text in fts_people)

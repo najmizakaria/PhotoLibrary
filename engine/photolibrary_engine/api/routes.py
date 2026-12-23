@@ -62,6 +62,8 @@ from .schemas import (
     BackupSnapshotResponse,
     CacheCleanupResponse,
     CatalogSummaryResponse,
+    ClearPersonNamesRequest,
+    ClearPersonNamesResponse,
     CurationImportResponse,
     DeleteOriginalRequest,
     DeleteOriginalResponse,
@@ -1344,6 +1346,43 @@ async def purge_biometrics(
     )
     await request.app.state.event_hub.publish("biometrics.purged", counts)
     return PurgeBiometricsResponse(**counts)
+
+
+@router.post(
+    "/people/clear-names",
+    response_model=ClearPersonNamesResponse,
+    dependencies=[SessionAuth],
+)
+async def clear_all_person_names(
+    payload: ClearPersonNamesRequest,
+    request: Request,
+) -> ClearPersonNamesResponse:
+    if not payload.confirm:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Explicit confirmation (confirm=true) is required to clear all names.",
+        )
+    result = request.app.state.repository.clear_all_person_names()
+    await request.app.state.event_hub.publish("people.names_cleared", result)
+    return ClearPersonNamesResponse(**result)
+
+
+@router.delete(
+    "/people/{person_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[SessionAuth],
+)
+async def delete_empty_person(person_id: str, request: Request) -> None:
+    try:
+        removed = request.app.state.repository.delete_empty_person(person_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    if not removed:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Person '{person_id}' not found.",
+        )
+    await request.app.state.event_hub.publish("person.deleted", {"id": person_id})
 
 
 # --- Milestone 5: Memories & Auto-Collections ---

@@ -580,6 +580,9 @@ class CatalogRepository:
                 (now,),
             )
 
+            # Remove any 0-photo ghost people left behind after unregistering this source
+            self._prune_empty_people(conn)
+
             # Auto-resolve any open duplicate group left with <= 1 remaining item
             conn.execute(
                 """
@@ -1426,6 +1429,23 @@ class CatalogRepository:
 
     # --- People & Biometric Governance (Milestone 4) ---
 
+    def _prune_empty_people(self, conn: sqlite3.Connection) -> int:
+        """Delete ghost people with 0 active faces across available/offline media."""
+        cursor = conn.execute(
+            """
+            DELETE FROM people
+            WHERE NOT EXISTS (
+                SELECT 1
+                FROM face_detections fd
+                JOIN media_items m ON m.id = fd.media_id
+                WHERE fd.person_id = people.id
+                  AND fd.assignment_source != 'user_ignored'
+                  AND m.availability IN ('available', 'offline')
+            );
+            """
+        )
+        return int(cursor.rowcount)
+
     def list_people(self, *, include_hidden: bool = False) -> list[PersonRecord]:
         hidden_clause = "" if include_hidden else "WHERE p.is_hidden = 0"
         with self._db.connection() as conn:
@@ -1443,7 +1463,7 @@ class CatalogRepository:
                     ON m.id = fd.media_id AND m.availability IN ('available', 'offline')
                 {hidden_clause}
                 GROUP BY p.id
-                HAVING COUNT(m.id) > 0 OR p.display_name IS NOT NULL OR p.is_self = 1
+                HAVING COUNT(m.id) > 0
                 ORDER BY p.is_self DESC,
                          (p.display_name IS NULL) ASC,
                          photo_count DESC,
@@ -1869,6 +1889,7 @@ class CatalogRepository:
                     (next_cover, now, person_id),
                 )
 
+            self._prune_empty_people(conn)
             refresh_people_fts_for_media(conn, affected_media)
 
         dest = self.get_person(dest_pid)
@@ -1917,8 +1938,84 @@ class CatalogRepository:
                     "UPDATE people SET cover_face_id = ?, updated_at = ? WHERE id = ?;",
                     (str(best["id"]) if best else None, now, pid),
                 )
+            self._prune_empty_people(conn)
             refresh_people_fts_for_media(conn, affected_media)
             return int(cursor.rowcount)
+
+    def clear_all_person_names(self) -> dict[str, int]:
+        """Clear all custom names & 'Me' flags and remove 0-photo ghost people (keeps faces)."""
+        now = _utc_now_iso()
+        with self._db.transaction() as conn:
+            names_cleared = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM people WHERE display_name IS NOT NULL OR is_self = 1;"
+                ).fetchone()[0]
+            )
+            conn.execute(
+                "UPDATE people SET display_name = NULL, is_self = 0, updated_at = ?;",
+                (now,),
+            )
+            empty_removed = self._prune_empty_people(conn)
+            conn.execute("UPDATE media_fts SET people_text = '';")
+            conn.execute(
+                """
+                INSERT INTO audit_log (action, target_type, target_id, details_json, created_at)
+                VALUES (?, ?, ?, ?, ?);
+                """,
+                (
+                    "people.names_cleared",
+                    "system",
+                    None,
+                    json.dumps(
+                        {
+                            "names_cleared": names_cleared,
+                            "empty_removed": empty_removed,
+                        }
+                    ),
+                    now,
+                ),
+            )
+        return {
+            "names_cleared": names_cleared,
+            "empty_removed": empty_removed,
+        }
+
+    def delete_empty_person(self, person_id: str) -> bool:
+        """Delete a 0-photo ghost person record; raises ValueError if active faces remain."""
+        now = _utc_now_iso()
+        with self._db.transaction() as conn:
+            exists = conn.execute(
+                "SELECT id FROM people WHERE id = ?;",
+                (person_id,),
+            ).fetchone()
+            if exists is None:
+                return False
+            active_faces = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM face_detections fd
+                    JOIN media_items m ON m.id = fd.media_id
+                    WHERE fd.person_id = ?
+                      AND fd.assignment_source != 'user_ignored'
+                      AND m.availability IN ('available', 'offline');
+                    """,
+                    (person_id,),
+                ).fetchone()[0]
+            )
+            if active_faces > 0:
+                raise ValueError(
+                    "Cannot delete a person who still has photos; clear their name or hide them."
+                )
+            conn.execute("DELETE FROM people WHERE id = ?;", (person_id,))
+            conn.execute(
+                """
+                INSERT INTO audit_log (action, target_type, target_id, details_json, created_at)
+                VALUES (?, ?, ?, ?, ?);
+                """,
+                ("people.deleted_empty", "person", person_id, json.dumps({}), now),
+            )
+            return True
 
     def purge_all_biometrics(
         self,

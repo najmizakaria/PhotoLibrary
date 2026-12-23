@@ -457,6 +457,22 @@ export const engineApi = {
     });
   },
 
+  clearAllPersonNames(): Promise<{
+    names_cleared: number;
+    empty_removed: number;
+  }> {
+    return requestJson("/api/v1/people/clear-names", {
+      method: "POST",
+      body: JSON.stringify({ confirm: true }),
+    });
+  },
+
+  deleteEmptyPerson(personId: string): Promise<void> {
+    return requestJson<void>(`/api/v1/people/${encodeURIComponent(personId)}`, {
+      method: "DELETE",
+    });
+  },
+
   // --- Memories & Auto-Collections (Milestone 5) ---
 
   listMemories(includeDismissed = false, memoryType?: MemoryType | null): Promise<MemoryItem[]> {
