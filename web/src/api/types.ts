@@ -121,6 +121,8 @@ export interface MediaItem {
   is_hidden: boolean;
   availability: MediaAvailability;
   live_photo_group_id: string | null;
+  motion_type?: "apple_live" | "android_motion" | null;
+  has_motion_video?: boolean;
 }
 
 export interface MediaListResponse {

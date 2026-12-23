@@ -212,7 +212,9 @@ class AiJobManager:
                 conn.execute(
                     """
                     SELECT COUNT(*) FROM media_items
-                    WHERE media_type = 'video' AND availability IN ('available', 'offline');
+                    WHERE media_type = 'video'
+                      AND is_live_companion = 0
+                      AND availability IN ('available', 'offline');
                     """
                 ).fetchone()[0]
             )
@@ -750,6 +752,7 @@ class AiJobManager:
                     FROM media_items m
                     JOIN media_pipeline_state p ON p.media_id = m.id
                     WHERE m.media_type = 'video'
+                      AND m.is_live_companion = 0
                       AND m.availability = 'available'
                       AND (m.video_sprite_relpath IS NULL
                            OR p.embed_state IN ('pending', 'failed')

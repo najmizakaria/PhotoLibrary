@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Callable
 
-CURRENT_SCHEMA_VERSION = 4
+CURRENT_SCHEMA_VERSION = 5
 
 MIGRATION_V1_SQL = """
 -- 1. Registered media sources (managed folders & linked external drives)
@@ -303,6 +303,24 @@ CREATE INDEX IF NOT EXISTS idx_media_active_timeline
 """
 
 
+MIGRATION_V5_SQL = """
+-- Live Photos (Apple .HEIC/.JPG + .MOV) & Android/Samsung Motion Photos (embedded MP4)
+ALTER TABLE media_items ADD COLUMN motion_type TEXT;
+ALTER TABLE media_items ADD COLUMN motion_offset_bytes INTEGER;
+ALTER TABLE media_items ADD COLUMN motion_length_bytes INTEGER;
+ALTER TABLE media_items ADD COLUMN motion_video_relpath TEXT;
+ALTER TABLE media_items ADD COLUMN is_live_companion INTEGER NOT NULL DEFAULT 0;
+
+CREATE INDEX IF NOT EXISTS idx_media_live_group
+    ON media_items (live_photo_group_id) WHERE live_photo_group_id IS NOT NULL;
+
+DROP INDEX IF EXISTS idx_media_active_timeline;
+CREATE INDEX IF NOT EXISTS idx_media_active_timeline_v5
+    ON media_items (is_hidden, is_live_companion, captured_at_utc DESC, id DESC)
+    WHERE availability IN ('available', 'offline');
+"""
+
+
 def _apply_v1(conn: sqlite3.Connection) -> None:
     for statement in _split_sql_statements(MIGRATION_V1_SQL):
         conn.execute(statement)
@@ -320,6 +338,11 @@ def _apply_v3(conn: sqlite3.Connection) -> None:
 
 def _apply_v4(conn: sqlite3.Connection) -> None:
     for statement in _split_sql_statements(MIGRATION_V4_SQL):
+        conn.execute(statement)
+
+
+def _apply_v5(conn: sqlite3.Connection) -> None:
+    for statement in _split_sql_statements(MIGRATION_V5_SQL):
         conn.execute(statement)
 
 
@@ -348,6 +371,7 @@ MIGRATIONS: list[tuple[int, Callable[[sqlite3.Connection], None]]] = [
     (2, _apply_v2),
     (3, _apply_v3),
     (4, _apply_v4),
+    (5, _apply_v5),
 ]
 
 

@@ -137,6 +137,8 @@ class MediaItemResponse(BaseModel):
     is_hidden: bool = False
     availability: Literal["available", "offline", "missing", "trashed"]
     live_photo_group_id: str | None
+    motion_type: Literal["apple_live", "android_motion"] | None = None
+    has_motion_video: bool = False
 
 
 class MediaListResponse(BaseModel):

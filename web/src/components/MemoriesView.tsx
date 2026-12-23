@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState, type FormEvent } from "react";
 import {
   ArrowLeft,
   Calendar,
+  CircleDot,
   Edit3,
   Eye,
   EyeOff,
@@ -24,6 +25,7 @@ import type {
   SafeDeleteMode,
 } from "../api/types";
 import { LightboxModal } from "./LightboxModal";
+import { LivePhotoHoverPreview } from "./LivePhotoHoverPreview";
 import { VideoHoverPreview, computeHoverRatio } from "./VideoHoverPreview";
 
 interface MemoriesViewProps {
@@ -65,6 +67,7 @@ export function MemoriesView({ albums, safeDeleteMode, onLibraryChanged }: Memor
   const [endDateDraft, setEndDateDraft] = useState("");
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const [hoveredVideoId, setHoveredVideoId] = useState<string | null>(null);
+  const [hoveredLiveId, setHoveredLiveId] = useState<string | null>(null);
   const [hoverRatio, setHoverRatio] = useState(0);
 
   const loadMemories = useCallback(async () => {
@@ -349,18 +352,21 @@ export function MemoriesView({ albums, safeDeleteMode, onLibraryChanged }: Memor
           {items.map((item, idx) => {
             const isCover = memory.cover_media_id === item.id;
             const isVideo = item.media_type === "video";
+            const isLive = item.media_type === "photo" && Boolean(item.has_motion_video);
             return (
               <div
                 key={item.id}
                 className="memory-media-card"
                 onMouseEnter={() => {
                   if (isVideo) setHoveredVideoId(item.id);
+                  if (isLive) setHoveredLiveId(item.id);
                 }}
                 onMouseMove={(e) => {
                   if (isVideo) setHoverRatio(computeHoverRatio(e));
                 }}
                 onMouseLeave={() => {
                   if (hoveredVideoId === item.id) setHoveredVideoId(null);
+                  if (hoveredLiveId === item.id) setHoveredLiveId(null);
                 }}
               >
                 <button
@@ -396,6 +402,25 @@ export function MemoriesView({ albums, safeDeleteMode, onLibraryChanged }: Memor
                       active={hoveredVideoId === item.id}
                       hoverRatio={hoverRatio}
                     />
+                  )}
+                  {isLive && (
+                    <>
+                      <LivePhotoHoverPreview
+                        item={item}
+                        active={hoveredLiveId === item.id}
+                      />
+                      <span
+                        className={`photo-tile-live-badge ${hoveredLiveId === item.id ? "playing" : ""}`}
+                        title={
+                          item.motion_type === "android_motion"
+                            ? "Motion Photo — hover to preview"
+                            : "Live Photo — hover to preview"
+                        }
+                      >
+                        <CircleDot size={11} aria-hidden="true" />
+                        LIVE
+                      </span>
+                    </>
                   )}
                 </button>
                 <div className="memory-item-actions">

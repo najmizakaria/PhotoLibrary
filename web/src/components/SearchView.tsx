@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import {
   BatteryWarning,
+  CircleDot,
   Cpu,
   FileText,
   Film,
@@ -21,6 +22,7 @@ import type {
   SafeDeleteMode,
 } from "../api/types";
 import { LightboxModal } from "./LightboxModal";
+import { LivePhotoHoverPreview } from "./LivePhotoHoverPreview";
 import { VideoHoverPreview, computeHoverRatio } from "./VideoHoverPreview";
 
 interface SearchViewProps {
@@ -63,6 +65,7 @@ export function SearchView({
   const [error, setError] = useState<string | null>(null);
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const [hoveredVideoId, setHoveredVideoId] = useState<string | null>(null);
+  const [hoveredLiveId, setHoveredLiveId] = useState<string | null>(null);
   const [hoverRatio, setHoverRatio] = useState(0);
 
   const runSearch = useCallback(async (q: string, disabled: string[]) => {
@@ -417,6 +420,7 @@ export function SearchView({
             <div className="photo-grid">
               {result.hits.map((hit, idx) => {
                 const item = hit.media;
+                const isLive = item.media_type === "photo" && Boolean(item.has_motion_video);
                 return (
                   <button
                     key={item.id}
@@ -424,12 +428,14 @@ export function SearchView({
                     className="photo-tile search-result-tile"
                     onMouseEnter={() => {
                       if (item.media_type === "video") setHoveredVideoId(item.id);
+                      if (isLive) setHoveredLiveId(item.id);
                     }}
                     onMouseMove={(e) => {
                       if (item.media_type === "video") setHoverRatio(computeHoverRatio(e));
                     }}
                     onMouseLeave={() => {
                       if (hoveredVideoId === item.id) setHoveredVideoId(null);
+                      if (hoveredLiveId === item.id) setHoveredLiveId(null);
                     }}
                     onClick={() => setLightboxIndex(idx)}
                     style={
@@ -461,6 +467,25 @@ export function SearchView({
                         active={hoveredVideoId === item.id}
                         hoverRatio={hoverRatio}
                       />
+                    )}
+                    {isLive && (
+                      <>
+                        <LivePhotoHoverPreview
+                          item={item}
+                          active={hoveredLiveId === item.id}
+                        />
+                        <span
+                          className={`photo-tile-live-badge ${hoveredLiveId === item.id ? "playing" : ""}`}
+                          title={
+                            item.motion_type === "android_motion"
+                              ? "Motion Photo — hover to preview"
+                              : "Live Photo — hover to preview"
+                          }
+                        >
+                          <CircleDot size={11} aria-hidden="true" />
+                          LIVE
+                        </span>
+                      </>
                     )}
                     <div className="search-match-badges">
                       {hit.match_reasons.slice(0, 2).map((reason) => (

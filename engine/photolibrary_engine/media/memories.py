@@ -130,6 +130,7 @@ def _load_candidates(conn: sqlite3.Connection) -> list[_MediaCandidate]:
         FROM media_items
         WHERE availability IN ('available', 'offline')
           AND is_hidden = 0
+          AND is_live_companion = 0
           AND captured_at_utc IS NOT NULL
         ORDER BY captured_at_utc DESC;
         """

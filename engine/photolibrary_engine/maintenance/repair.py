@@ -60,7 +60,8 @@ def _collect_referenced_cache_sets(
         preview_rels: set[str] = set()
         for row in conn.execute(
             """
-            SELECT thumb_sm_relpath, thumb_md_relpath, video_sprite_relpath
+            SELECT thumb_sm_relpath, thumb_md_relpath,
+                   video_sprite_relpath, motion_video_relpath
             FROM media_items
             WHERE availability IN ('available', 'offline');
             """
@@ -71,6 +72,8 @@ def _collect_referenced_cache_sets(
                 thumb_rels.add(str(row["thumb_md_relpath"]).replace("\\", "/"))
             if row["video_sprite_relpath"]:
                 preview_rels.add(str(row["video_sprite_relpath"]).replace("\\", "/"))
+            if row["motion_video_relpath"]:
+                preview_rels.add(str(row["motion_video_relpath"]).replace("\\", "/"))
 
         for row in conn.execute(
             """
@@ -105,7 +108,9 @@ def _find_orphan_cache_files(
                 orphans.append(file_path)
 
     if config.video_previews_dir.is_dir():
-        for file_path in config.video_previews_dir.rglob("*.webp"):
+        for file_path in config.video_previews_dir.rglob("*"):
+            if not file_path.is_file() or file_path.suffix.lower() not in (".webp", ".mp4"):
+                continue
             rel = file_path.relative_to(config.video_previews_dir).as_posix()
             if rel not in preview_rels:
                 orphans.append(file_path)

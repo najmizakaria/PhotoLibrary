@@ -81,6 +81,8 @@ class MediaGridItem:
     is_hidden: bool
     availability: str
     live_photo_group_id: str | None
+    motion_type: str | None = None
+    has_motion_video: bool = False
     has_video_sprite: bool = False
     video_sprite_frames: int | None = None
 
@@ -157,6 +159,11 @@ class MediaFileRef:
     duration_ms: int | None = None
     video_sprite_relpath: str | None = None
     video_sprite_frames: int | None = None
+    live_photo_group_id: str | None = None
+    motion_type: str | None = None
+    motion_offset_bytes: int | None = None
+    motion_length_bytes: int | None = None
+    motion_video_relpath: str | None = None
 
 
 @dataclass(frozen=True)
@@ -237,6 +244,8 @@ class DuplicateGroupRecord:
 
 def _row_to_grid_item(row: sqlite3.Row) -> MediaGridItem:
     keys = set(row.keys())
+    raw_motion = str(row["motion_type"]) if "motion_type" in keys and row["motion_type"] else None
+    motion_type = raw_motion if raw_motion in ("apple_live", "android_motion") else None
     return MediaGridItem(
         id=str(row["id"]),
         source_id=str(row["source_id"]),
@@ -264,6 +273,8 @@ def _row_to_grid_item(row: sqlite3.Row) -> MediaGridItem:
         live_photo_group_id=(
             str(row["live_photo_group_id"]) if row["live_photo_group_id"] else None
         ),
+        motion_type=motion_type,
+        has_motion_video=motion_type is not None,
         has_video_sprite=bool(row["has_video_sprite"]) if "has_video_sprite" in keys else False,
         video_sprite_frames=(
             int(row["video_sprite_frames"])
@@ -324,7 +335,8 @@ class CatalogRepository:
             sources_count = int(conn.execute("SELECT COUNT(*) FROM sources;").fetchone()[0])
             media_count = int(
                 conn.execute(
-                    "SELECT COUNT(*) FROM media_items WHERE availability != 'trashed';"
+                    "SELECT COUNT(*) FROM media_items "
+                    "WHERE availability != 'trashed' AND is_live_companion = 0;"
                 ).fetchone()[0]
             )
             albums_count = int(conn.execute("SELECT COUNT(*) FROM albums;").fetchone()[0])
@@ -349,6 +361,7 @@ class CatalogRepository:
                 FROM sources s
                 LEFT JOIN media_items m
                     ON m.source_id = s.id AND m.availability != 'trashed'
+                   AND m.is_live_companion = 0
                 GROUP BY s.id
                 ORDER BY s.name COLLATE NOCASE ASC;
                 """
@@ -454,7 +467,10 @@ class CatalogRepository:
         include_missing: bool = False,
     ) -> tuple[list[MediaGridItem], int]:
         """Return a page of unified chronological media across all sources plus total count."""
-        where_clauses: list[str] = ["m.is_hidden = 1" if show_hidden else "m.is_hidden = 0"]
+        where_clauses: list[str] = [
+            "m.is_hidden = 1" if show_hidden else "m.is_hidden = 0",
+            "m.is_live_companion = 0",
+        ]
         joins: list[str] = []
         params: list[object] = []
 
@@ -547,7 +563,8 @@ class CatalogRepository:
                        (m.thumb_md_relpath IS NOT NULL) AS has_thumb_md,
                        (m.video_sprite_relpath IS NOT NULL) AS has_video_sprite,
                        m.video_sprite_frames,
-                       m.is_favorite, m.is_hidden, m.availability, m.live_photo_group_id
+                       m.is_favorite, m.is_hidden, m.availability,
+                       m.live_photo_group_id, m.motion_type
                 FROM media_items m
                 JOIN sources s ON s.id = m.source_id
                 {join_sql}
@@ -571,6 +588,7 @@ class CatalogRepository:
         """Return YYYY-MM item counts for fast timeline scrubbing."""
         where_clauses = [
             "is_hidden = 0",
+            "is_live_companion = 0",
             "availability IN ('available', 'offline')",
             "captured_at_utc IS NOT NULL",
         ]
@@ -610,6 +628,7 @@ class CatalogRepository:
                 FROM media_items
                 WHERE availability IN ('available', 'offline')
                   AND is_hidden = 0
+                  AND is_live_companion = 0
                   AND geo_state IS NOT NULL
                 GROUP BY geo_state, geo_country
                 ORDER BY cnt DESC, geo_state ASC
@@ -622,6 +641,7 @@ class CatalogRepository:
                 FROM media_items
                 WHERE availability IN ('available', 'offline')
                   AND is_hidden = 0
+                  AND is_live_companion = 0
                   AND geo_country IS NOT NULL
                 GROUP BY geo_country
                 ORDER BY cnt DESC, geo_country ASC
@@ -637,6 +657,7 @@ class CatalogRepository:
                 JOIN media_items m ON m.id = e.media_id
                 WHERE m.availability IN ('available', 'offline')
                   AND m.is_hidden = 0
+                  AND m.is_live_companion = 0
                   AND TRIM(COALESCE(e.camera_make, '') || ' ' || COALESCE(e.camera_model, '')) != ''
                 GROUP BY cam_label
                 ORDER BY cnt DESC, cam_label ASC
@@ -648,7 +669,7 @@ class CatalogRepository:
                     """
                     SELECT COUNT(*) FROM media_items
                     WHERE availability IN ('available', 'offline')
-                      AND is_hidden = 0 AND is_favorite = 1;
+                      AND is_hidden = 0 AND is_live_companion = 0 AND is_favorite = 1;
                     """
                 ).fetchone()[0]
             )
@@ -656,7 +677,8 @@ class CatalogRepository:
                 conn.execute(
                     """
                     SELECT COUNT(*) FROM media_items
-                    WHERE availability IN ('available', 'offline') AND is_hidden = 1;
+                    WHERE availability IN ('available', 'offline')
+                      AND is_live_companion = 0 AND is_hidden = 1;
                     """
                 ).fetchone()[0]
             )
@@ -712,7 +734,8 @@ class CatalogRepository:
                        m.geo_locality, m.user_caption, m.blur_score, m.thumbhash,
                        (m.thumb_sm_relpath IS NOT NULL) AS has_thumb_sm,
                        (m.thumb_md_relpath IS NOT NULL) AS has_thumb_md,
-                       m.is_favorite, m.is_hidden, m.availability, m.live_photo_group_id,
+                       m.is_favorite, m.is_hidden, m.availability,
+                       m.live_photo_group_id, m.motion_type,
                        e.camera_make, e.camera_model, e.lens_model, e.iso, e.aperture,
                        e.shutter_speed, e.focal_length, e.video_codec, e.audio_codec, e.fps,
                        COALESCE(p.thumb_state, 'pending') AS thumb_state, p.last_error
@@ -1166,12 +1189,14 @@ class CatalogRepository:
                            m.geo_country, m.geo_state, m.geo_city, m.thumbhash,
                            (m.thumb_sm_relpath IS NOT NULL) AS has_thumb_sm,
                            (m.thumb_md_relpath IS NOT NULL) AS has_thumb_md,
-                           m.is_favorite, m.is_hidden, m.availability, m.live_photo_group_id
+                           m.is_favorite, m.is_hidden, m.availability,
+                           m.live_photo_group_id, m.motion_type
                     FROM duplicate_group_items dgi
                     JOIN media_items m ON m.id = dgi.media_id
                     JOIN sources s ON s.id = m.source_id
                     WHERE dgi.group_id = ?
                       AND m.availability IN ('available', 'offline')
+                      AND m.is_live_companion = 0
                     ORDER BY dgi.is_recommended_keep DESC, m.size_bytes DESC;
                     """,
                     (gid,),
@@ -1856,12 +1881,14 @@ class CatalogRepository:
                        (m.thumb_md_relpath IS NOT NULL) AS has_thumb_md,
                        (m.video_sprite_relpath IS NOT NULL) AS has_video_sprite,
                        m.video_sprite_frames,
-                       m.is_favorite, m.is_hidden, m.availability, m.live_photo_group_id
+                       m.is_favorite, m.is_hidden, m.availability,
+                       m.live_photo_group_id, m.motion_type
                 FROM memory_items mi
                 JOIN media_items m ON m.id = mi.media_id
                 JOIN sources s ON s.id = m.source_id
                 WHERE mi.memory_id = ?
                   AND mi.is_removed = 0
+                  AND m.is_live_companion = 0
                   AND m.availability IN ('available', 'offline')
                   AND m.is_hidden = 0
                 ORDER BY m.captured_at_utc ASC, mi.rank_score DESC;
@@ -1989,6 +2016,35 @@ class CatalogRepository:
                 (relpath, frame_count, now, media_id),
             )
 
+    def update_motion_video_relpath(self, media_id: str, relpath: str) -> None:
+        now = _utc_now_iso()
+        with self._db.transaction() as conn:
+            conn.execute(
+                "UPDATE media_items SET motion_video_relpath = ?, updated_at = ? WHERE id = ?;",
+                (relpath, now, media_id),
+            )
+
+    def resolve_companion_video_path(self, ref: MediaFileRef) -> Path | None:
+        """Resolve the paired companion .MOV path for an Apple Live Photo."""
+        if not ref.live_photo_group_id:
+            return None
+        with self._db.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT id FROM media_items
+                WHERE live_photo_group_id = ? AND id != ? AND is_live_companion = 1
+                  AND availability = 'available'
+                LIMIT 1;
+                """,
+                (ref.live_photo_group_id, ref.id),
+            ).fetchone()
+        if row is None:
+            return None
+        comp_ref = self.get_media_file_ref(str(row["id"]))
+        if comp_ref is None:
+            return None
+        return self.resolve_original_path(comp_ref)
+
     # --- File Access & Audit ---
 
     def get_media_file_ref(self, media_id: str) -> MediaFileRef | None:
@@ -1999,7 +2055,9 @@ class CatalogRepository:
                        s.volume_guid AS source_volume_guid, m.relative_path,
                        m.file_name, m.media_type, m.availability,
                        m.thumb_sm_relpath, m.thumb_md_relpath,
-                       m.duration_ms, m.video_sprite_relpath, m.video_sprite_frames
+                       m.duration_ms, m.video_sprite_relpath, m.video_sprite_frames,
+                       m.live_photo_group_id, m.motion_type, m.motion_offset_bytes,
+                       m.motion_length_bytes, m.motion_video_relpath
                 FROM media_items m
                 JOIN sources s ON s.id = m.source_id
                 WHERE m.id = ?;
@@ -2008,6 +2066,7 @@ class CatalogRepository:
             ).fetchone()
         if row is None:
             return None
+        raw_motion = str(row["motion_type"]) if row["motion_type"] else None
         return MediaFileRef(
             id=str(row["id"]),
             source_id=str(row["source_id"]),
@@ -2029,6 +2088,23 @@ class CatalogRepository:
                 int(row["video_sprite_frames"])
                 if row["video_sprite_frames"] is not None
                 else None
+            ),
+            live_photo_group_id=(
+                str(row["live_photo_group_id"]) if row["live_photo_group_id"] else None
+            ),
+            motion_type=raw_motion if raw_motion in ("apple_live", "android_motion") else None,
+            motion_offset_bytes=(
+                int(row["motion_offset_bytes"])
+                if row["motion_offset_bytes"] is not None
+                else None
+            ),
+            motion_length_bytes=(
+                int(row["motion_length_bytes"])
+                if row["motion_length_bytes"] is not None
+                else None
+            ),
+            motion_video_relpath=(
+                str(row["motion_video_relpath"]) if row["motion_video_relpath"] else None
             ),
         )
 

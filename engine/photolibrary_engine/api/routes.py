@@ -41,6 +41,7 @@ from ..maintenance import (
 )
 from ..media import detect_optional_media_tools, generate_thumbnails
 from ..media.memories import generate_memories
+from ..media.motion_photo import build_playable_motion_clip
 from ..media.video_intel import generate_video_sprite
 from ..scanner import resolve_source_location
 from ..scanner.duplicates import scan_duplicates
@@ -165,6 +166,8 @@ def _to_media_item_response(item: MediaGridItem) -> MediaItemResponse:
         is_hidden=item.is_hidden,
         availability=item.availability,  # type: ignore[arg-type]
         live_photo_group_id=item.live_photo_group_id,
+        motion_type=item.motion_type,  # type: ignore[arg-type]
+        has_motion_video=item.has_motion_video,
     )
 
 
@@ -745,6 +748,68 @@ async def get_media_video_sprite(media_id: str, request: Request) -> FileRespons
             "X-Sprite-Frames": str(sprite.frame_count),
             "Access-Control-Expose-Headers": "X-Sprite-Frames",
         },
+    )
+
+
+@router.get("/media/{media_id}/motion", dependencies=[SessionAuth])
+async def get_media_motion_video(media_id: str, request: Request) -> FileResponse:
+    """Stream browser-playable H.264 MP4 clip for an Apple Live Photo or Android Motion Photo."""
+    repo = request.app.state.repository
+    ref = repo.get_media_file_ref(media_id)
+    if ref is None or ref.motion_type not in ("apple_live", "android_motion"):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="This media item does not have a Live or Motion Photo video clip.",
+        )
+
+    previews_dir: Path = request.app.state.config.video_previews_dir
+    if ref.motion_video_relpath:
+        cached = (previews_dir / ref.motion_video_relpath).resolve()
+        if cached.is_file() and cached.stat().st_size > 0:
+            return FileResponse(
+                cached,
+                media_type="video/mp4",
+                headers={"Cache-Control": "private, max-age=31536000, immutable"},
+            )
+
+    original_path = repo.resolve_original_path(ref)
+    companion_path = (
+        repo.resolve_companion_video_path(ref) if ref.motion_type == "apple_live" else None
+    )
+    if ref.motion_type == "android_motion" and (
+        original_path is None or not original_path.is_file()
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Motion Photo original is currently offline.",
+        )
+    if ref.motion_type == "apple_live" and (companion_path is None or not companion_path.is_file()):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Paired Live Photo .MOV clip is currently offline.",
+        )
+
+    relpath = await asyncio.to_thread(
+        build_playable_motion_clip,
+        media_id=media_id,
+        motion_type=ref.motion_type,
+        original_path=original_path or Path(),
+        video_previews_dir=previews_dir,
+        offset_bytes=ref.motion_offset_bytes,
+        length_bytes=ref.motion_length_bytes,
+        companion_video_path=companion_path,
+    )
+    if not relpath or not (previews_dir / relpath).is_file():
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Unable to prepare playable Live/Motion Photo clip (check FFmpeg).",
+        )
+
+    repo.update_motion_video_relpath(media_id, relpath)
+    return FileResponse(
+        previews_dir / relpath,
+        media_type="video/mp4",
+        headers={"Cache-Control": "private, max-age=31536000, immutable"},
     )
 
 

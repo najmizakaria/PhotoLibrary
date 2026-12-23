@@ -45,6 +45,10 @@ foreach ($f in @(
     Copy-Item (Join-Path $RootDir $f) -Destination $StageDir
 }
 
+$StageAssets = Join-Path $StageDir "assets"
+New-Item -ItemType Directory -Force -Path $StageAssets | Out-Null
+Copy-Item (Join-Path $RootDir "assets\*") -Destination $StageAssets -Recurse
+
 $StageWebDist = Join-Path $StageDir "web\dist"
 New-Item -ItemType Directory -Force -Path $StageWebDist | Out-Null
 Copy-Item (Join-Path $WebDir "dist\*") -Destination $StageWebDist -Recurse

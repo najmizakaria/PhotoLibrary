@@ -30,6 +30,7 @@ import type {
   TimelineBucket,
 } from "../api/types";
 import { LightboxModal } from "./LightboxModal";
+import { LivePhotoHoverPreview } from "./LivePhotoHoverPreview";
 import { SyncBar } from "./SyncBar";
 import { VideoHoverPreview, computeHoverRatio } from "./VideoHoverPreview";
 
@@ -118,6 +119,7 @@ export function PhotosView({
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const [hoveredVideoId, setHoveredVideoId] = useState<string | null>(null);
+  const [hoveredLiveId, setHoveredLiveId] = useState<string | null>(null);
   const [hoverRatio, setHoverRatio] = useState(0);
 
   // Multi-select curation state
@@ -685,8 +687,11 @@ export function PhotosView({
                         type="button"
                         className={`photo-tile ${isSelected ? "selected" : ""}`}
                         onMouseEnter={() => {
-                          if (item.media_type === "video" && !selectMode) {
+                          if (selectMode) return;
+                          if (item.media_type === "video") {
                             setHoveredVideoId(item.id);
+                          } else if (item.has_motion_video) {
+                            setHoveredLiveId(item.id);
                           }
                         }}
                         onMouseMove={(e) => {
@@ -696,6 +701,7 @@ export function PhotosView({
                         }}
                         onMouseLeave={() => {
                           if (hoveredVideoId === item.id) setHoveredVideoId(null);
+                          if (hoveredLiveId === item.id) setHoveredLiveId(null);
                         }}
                         onClick={() => {
                           if (selectMode) {
@@ -741,6 +747,13 @@ export function PhotosView({
                           />
                         )}
 
+                        {item.media_type === "photo" && item.has_motion_video && !selectMode && (
+                          <LivePhotoHoverPreview
+                            item={item}
+                            active={hoveredLiveId === item.id}
+                          />
+                        )}
+
                         {selectMode && (
                           <span className={`tile-select-check ${isSelected ? "checked" : ""}`}>
                             {isSelected && <Check size={13} strokeWidth={3} />}
@@ -760,9 +773,20 @@ export function PhotosView({
                           </span>
                         )}
 
-                        {item.live_photo_group_id && item.media_type === "photo" && !selectMode && (
-                          <span className="tile-live-badge">LIVE</span>
-                        )}
+                        {(item.has_motion_video || item.live_photo_group_id) &&
+                          item.media_type === "photo" &&
+                          !selectMode && (
+                            <span
+                              className={`tile-live-badge ${hoveredLiveId === item.id ? "playing" : ""}`}
+                              title={
+                                item.motion_type === "android_motion"
+                                  ? "Motion Photo — hover to preview"
+                                  : "Live Photo — hover to preview"
+                              }
+                            >
+                              LIVE
+                            </span>
+                          )}
 
                         {isOffline && (
                           <span className="tile-offline-badge" title="Source drive offline">

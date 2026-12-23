@@ -431,7 +431,11 @@ class HybridSearchEngine:
             parsed.chips = [c for c in parsed.chips if c.kind not in disabled]
 
         # 1. SQL Pre-Filter Candidate Set
-        where_clauses = ["m.is_hidden = 0", "m.availability IN ('available', 'offline')"]
+        where_clauses = [
+            "m.is_hidden = 0",
+            "m.is_live_companion = 0",
+            "m.availability IN ('available', 'offline')",
+        ]
         params: list[object] = []
 
         if parsed.media_type in ("photo", "video"):
@@ -474,7 +478,8 @@ class HybridSearchEngine:
                        (m.thumb_md_relpath IS NOT NULL) AS has_thumb_md,
                        (m.video_sprite_relpath IS NOT NULL) AS has_video_sprite,
                        m.video_sprite_frames,
-                       m.is_favorite, m.is_hidden, m.availability, m.live_photo_group_id
+                       m.is_favorite, m.is_hidden, m.availability,
+                       m.live_photo_group_id, m.motion_type
                 FROM media_items m
                 JOIN sources s ON s.id = m.source_id
                 WHERE {where_sql}

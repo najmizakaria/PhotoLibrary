@@ -3,6 +3,7 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  CircleDot,
   Edit3,
   Eye,
   EyeOff,
@@ -17,7 +18,13 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
-import { engineApi, faceCropUrl, mediaOriginalUrl, mediaThumbUrl } from "../api/client";
+import {
+  engineApi,
+  faceCropUrl,
+  mediaMotionUrl,
+  mediaOriginalUrl,
+  mediaThumbUrl,
+} from "../api/client";
 import type { Album, MediaDetail, MediaItem, SafeDeleteMode } from "../api/types";
 
 interface LightboxModalProps {
@@ -87,9 +94,12 @@ export function LightboxModal({
 }: LightboxModalProps) {
   const item = items[index];
   const seekAppliedRef = useRef(false);
+  const holdPlayRef = useRef(false);
   const [detail, setDetail] = useState<MediaDetail | null>(null);
   const [showInfo, setShowInfo] = useState(true);
   const [zoomed, setZoomed] = useState(false);
+  const [playingLive, setPlayingLive] = useState(false);
+  const [liveError, setLiveError] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
   const [confirmTrash, setConfirmTrash] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -108,6 +118,8 @@ export function LightboxModal({
   const manualAlbums = albums.filter((a) => a.album_type === "manual");
   const isFavorite = detail ? detail.is_favorite : item.is_favorite;
   const isHidden = detail ? detail.is_hidden : item.is_hidden;
+  const effectiveMotionType = detail?.motion_type ?? item.motion_type ?? null;
+  const hasMotionVideo = Boolean(detail?.has_motion_video ?? item.has_motion_video);
 
   const loadDetail = async (mediaId: string) => {
     try {
@@ -125,6 +137,9 @@ export function LightboxModal({
 
   useEffect(() => {
     setZoomed(false);
+    holdPlayRef.current = false;
+    setPlayingLive(false);
+    setLiveError(null);
     setEditing(false);
     setConfirmTrash(false);
     setDrawerMsg(null);
@@ -242,6 +257,10 @@ export function LightboxModal({
         void handleToggleFavorite();
       } else if (event.key.toLowerCase() === "z" && item.media_type === "photo") {
         setZoomed((prev) => !prev);
+      } else if (event.key.toLowerCase() === "l" && item.media_type === "photo" && hasMotionVideo) {
+        holdPlayRef.current = false;
+        setLiveError(null);
+        setPlayingLive((prev) => !prev);
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -307,6 +326,21 @@ export function LightboxModal({
         </div>
 
         <div className="lightbox-controls">
+          {item.media_type === "photo" && hasMotionVideo && (
+            <button
+              type="button"
+              className={`lightbox-live-btn ${playingLive ? "active" : ""}`}
+              onClick={() => {
+                holdPlayRef.current = false;
+                setLiveError(null);
+                setPlayingLive((prev) => !prev);
+              }}
+              title="Play/Stop Live Motion with sound (L)"
+            >
+              <CircleDot size={15} aria-hidden="true" />
+              {playingLive ? "Playing LIVE" : "LIVE"}
+            </button>
+          )}
           <button
             type="button"
             className={`lightbox-icon-btn ${isFavorite ? "fav-active" : ""}`}
@@ -408,15 +442,67 @@ export function LightboxModal({
               />
             )
           ) : (
-            <img
-              key={`${item.id}-${zoomed ? "full" : "md"}`}
-              src={photoSrc}
-              alt={item.file_name}
-              className={`lightbox-image ${zoomed ? "zoomed" : ""}`}
-              onClick={() => {
-                if (!isOffline) setZoomed((prev) => !prev);
+            <div
+              className="lightbox-live-stage-wrap"
+              onPointerDown={() => {
+                if (hasMotionVideo && !zoomed) {
+                  holdPlayRef.current = true;
+                  setLiveError(null);
+                  setPlayingLive(true);
+                }
               }}
-            />
+              onPointerUp={() => {
+                if (holdPlayRef.current) {
+                  holdPlayRef.current = false;
+                  setPlayingLive(false);
+                }
+              }}
+              onPointerLeave={() => {
+                if (holdPlayRef.current) {
+                  holdPlayRef.current = false;
+                  setPlayingLive(false);
+                }
+              }}
+            >
+              <img
+                key={`${item.id}-${zoomed ? "full" : "md"}`}
+                src={photoSrc}
+                alt={item.file_name}
+                className={`lightbox-image ${zoomed ? "zoomed" : ""} ${playingLive ? "live-hidden" : ""}`}
+                draggable={false}
+                onClick={() => {
+                  if (!isOffline && !hasMotionVideo) setZoomed((prev) => !prev);
+                }}
+              />
+              {hasMotionVideo && playingLive && (
+                <video
+                  key={`live-${item.id}`}
+                  className="lightbox-video lightbox-live-video-overlay"
+                  src={mediaMotionUrl(item.id)}
+                  autoPlay
+                  playsInline
+                  onEnded={() => setPlayingLive(false)}
+                  onError={() => {
+                    setPlayingLive(false);
+                    setLiveError("Unable to play motion clip (source may be offline).");
+                  }}
+                />
+              )}
+              {hasMotionVideo && (
+                <div className="lightbox-live-hint">
+                  {playingLive ? (
+                    <span className="lightbox-live-playing-pill">● LIVE</span>
+                  ) : liveError ? (
+                    <span>{liveError}</span>
+                  ) : (
+                    <span>
+                      {effectiveMotionType === "android_motion" ? "Motion Photo" : "Live Photo"} —
+                      Hold image or press <strong>L</strong> to play with sound
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
           )}
 
           {hasNext && (
@@ -544,6 +630,13 @@ export function LightboxModal({
                   ? ` • ${formatDuration(item.duration_ms)}`
                   : ""}
               </div>
+              {hasMotionVideo && (
+                <div className="drawer-hint">
+                  {effectiveMotionType === "android_motion"
+                    ? "Motion Photo (Android / Samsung embedded video)"
+                    : "Live Photo (iPhone still + paired .MOV clip)"}
+                </div>
+              )}
             </div>
 
             {detail && detail.faces.length > 0 && (
@@ -643,6 +736,7 @@ export function LightboxModal({
                     >
                       Confirm{" "}
                       {safeDeleteMode === "quarantine" ? "Quarantine" : "Recycle Bin"}
+                      {effectiveMotionType === "apple_live" ? " (Photo + .MOV)" : ""}
                     </button>
                     <button
                       type="button"
@@ -667,6 +761,12 @@ export function LightboxModal({
 
             <div className="drawer-hint">
               <code>←/→</code> Nav • <code>F</code> Fav • <code>I</code> Info • <code>Z</code> Zoom
+              {hasMotionVideo ? (
+                <>
+                  {" "}
+                  • <code>L</code> Live
+                </>
+              ) : null}
             </div>
           </aside>
         )}

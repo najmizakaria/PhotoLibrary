@@ -95,6 +95,10 @@ export function mediaSpriteUrl(mediaId: string): string {
   return `/api/v1/media/${encodeURIComponent(mediaId)}/sprite`;
 }
 
+export function mediaMotionUrl(mediaId: string): string {
+  return `/api/v1/media/${encodeURIComponent(mediaId)}/motion`;
+}
+
 export function faceCropUrl(faceId: string): string {
   return `/api/v1/faces/${encodeURIComponent(faceId)}/crop`;
 }

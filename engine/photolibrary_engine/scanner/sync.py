@@ -16,6 +16,7 @@ from pathlib import Path
 from ..db.connection import DatabaseManager
 from ..media.geocoder import format_geo_text, reverse_geocode_coords
 from ..media.metadata import extract_metadata
+from ..media.motion_photo import detect_embedded_motion_photo
 from ..media.thumbnailer import generate_thumbnails
 from ..media.tools import find_tool
 from .formats import IGNORED_DIR_NAMES, classify_media_type
@@ -320,6 +321,8 @@ class SyncEngine:
 
         # Pair companion Live Photos (e.g., IMG_1234.HEIC + IMG_1234.MOV in same folder)
         self._pair_live_photos(src_id)
+        # Detect embedded Android/Samsung Motion Photos on any newly migrated photos once
+        self._backfill_android_motion_photos(src_id, resolved_path)
         # Backfill offline reverse geocoding for existing GPS media missing geo names
         self._backfill_offline_geo(src_id)
         self._mark_source_online(src_id, completed=True)
@@ -614,6 +617,20 @@ class SyncEngine:
         if thumb.status == "done":
             stats.thumbnails_generated += 1
 
+        motion_type: str | None = None
+        motion_offset: int | None = None
+        motion_length: int | None = None
+        live_group_id: str | None = None
+        if item.media_type == "photo":
+            embedded = detect_embedded_motion_photo(item.abs_path)
+            if embedded is not None:
+                motion_type = "android_motion"
+                motion_offset = embedded.offset_bytes
+                motion_length = embedded.length_bytes
+                live_group_id = media_id
+            else:
+                motion_type = "none"
+
         with self._db.transaction() as conn:
             conn.execute(
                 """
@@ -624,6 +641,7 @@ class SyncEngine:
                     captured_at_utc, captured_tz_offset, date_source,
                     gps_lat, gps_lon, geo_country, geo_state, geo_city, geo_locality,
                     thumbhash, thumb_sm_relpath, thumb_md_relpath, blur_score,
+                    live_photo_group_id, motion_type, motion_offset_bytes, motion_length_bytes,
                     availability, created_at, updated_at
                 )
                 VALUES (
@@ -632,6 +650,7 @@ class SyncEngine:
                     ?, ?, ?, ?,
                     ?, ?, ?,
                     ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?,
                     ?, ?, ?, ?,
                     'available', ?, ?
                 );
@@ -665,6 +684,10 @@ class SyncEngine:
                     thumb.sm_relpath,
                     thumb.md_relpath,
                     thumb.blur_score,
+                    live_group_id,
+                    motion_type,
+                    motion_offset,
+                    motion_length,
                     now,
                     now,
                 ),
@@ -787,11 +810,12 @@ class SyncEngine:
             stats.thumbnails_generated += 1
 
     def _pair_live_photos(self, src_id: str) -> None:
-        """Link companion still photo + short .mov clip sharing identical folder & stem."""
+        """Link Apple Live Photo still + short <=10s .mov sharing identical folder & stem."""
         with self._db.connection() as conn:
             rows = conn.execute(
                 """
-                SELECT id, relative_path, extension, media_type, live_photo_group_id
+                SELECT id, relative_path, extension, media_type, duration_ms,
+                       live_photo_group_id, motion_type, is_live_companion
                 FROM media_items
                 WHERE source_id = ? AND availability = 'available';
                 """,
@@ -804,25 +828,107 @@ class SyncEngine:
             stem_key = str(Path(rel).with_suffix("")).lower()
             by_stem.setdefault(stem_key, []).append(dict(row))
 
-        updates: list[tuple[str, str]] = []
+        photo_updates: list[tuple[str, str]] = []
+        mov_updates: list[tuple[str, str]] = []
         for group in by_stem.values():
             if len(group) < 2:
                 continue
             photos = [g for g in group if g["media_type"] == "photo"]
-            movs = [g for g in group if str(g["extension"]).lower() == ".mov"]
+            movs = [
+                g
+                for g in group
+                if str(g["extension"]).lower() == ".mov"
+                and (g["duration_ms"] is None or int(g["duration_ms"]) <= 10_000)
+            ]
             if len(photos) == 1 and len(movs) == 1:
                 existing_gid = photos[0]["live_photo_group_id"] or movs[0]["live_photo_group_id"]
                 gid = str(existing_gid) if existing_gid else str(uuid.uuid4())
-                if photos[0]["live_photo_group_id"] != gid:
-                    updates.append((gid, str(photos[0]["id"])))
-                if movs[0]["live_photo_group_id"] != gid:
-                    updates.append((gid, str(movs[0]["id"])))
+                if (
+                    photos[0]["live_photo_group_id"] != gid
+                    or photos[0]["motion_type"] != "apple_live"
+                    or int(photos[0]["is_live_companion"] or 0) != 0
+                ):
+                    photo_updates.append((gid, str(photos[0]["id"])))
+                if (
+                    movs[0]["live_photo_group_id"] != gid
+                    or movs[0]["motion_type"] != "apple_live"
+                    or int(movs[0]["is_live_companion"] or 0) != 1
+                ):
+                    mov_updates.append((gid, str(movs[0]["id"])))
 
-        if updates:
+        if photo_updates or mov_updates:
             with self._db.transaction() as conn:
+                if photo_updates:
+                    conn.executemany(
+                        """
+                        UPDATE media_items
+                        SET live_photo_group_id = ?, motion_type = 'apple_live',
+                            is_live_companion = 0
+                        WHERE id = ?;
+                        """,
+                        photo_updates,
+                    )
+                if mov_updates:
+                    conn.executemany(
+                        """
+                        UPDATE media_items
+                        SET live_photo_group_id = ?, motion_type = 'apple_live',
+                            is_live_companion = 1
+                        WHERE id = ?;
+                        """,
+                        mov_updates,
+                    )
+
+    def _backfill_android_motion_photos(self, src_id: str, effective_root: Path) -> None:
+        """Scan previously indexed photos once for embedded Android/Samsung Motion MP4s."""
+        with self._db.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, relative_path
+                FROM media_items
+                WHERE source_id = ?
+                  AND media_type = 'photo'
+                  AND availability = 'available'
+                  AND motion_type IS NULL;
+                """,
+                (src_id,),
+            ).fetchall()
+
+        if not rows:
+            return
+
+        now = _utc_now()
+        motion_updates: list[tuple[str, int, int, str, str]] = []
+        static_ids: list[tuple[str, str]] = []
+        for row in rows:
+            mid = str(row["id"])
+            abs_path = effective_root / Path(str(row["relative_path"]))
+            embedded = detect_embedded_motion_photo(abs_path)
+            if embedded is not None:
+                motion_updates.append(
+                    (mid, embedded.offset_bytes, embedded.length_bytes, now, mid)
+                )
+            else:
+                static_ids.append((now, mid))
+
+        with self._db.transaction() as conn:
+            if motion_updates:
                 conn.executemany(
-                    "UPDATE media_items SET live_photo_group_id = ? WHERE id = ?;",
-                    updates,
+                    """
+                    UPDATE media_items
+                    SET live_photo_group_id = COALESCE(live_photo_group_id, ?),
+                        motion_type = 'android_motion',
+                        motion_offset_bytes = ?,
+                        motion_length_bytes = ?,
+                        updated_at = ?
+                    WHERE id = ?;
+                    """,
+                    motion_updates,
+                )
+            if static_ids:
+                conn.executemany(
+                    "UPDATE media_items SET motion_type = 'none', updated_at = ? WHERE id = ?;",
+                    static_ids,
                 )
 
     def _backfill_offline_geo(self, src_id: str) -> None:

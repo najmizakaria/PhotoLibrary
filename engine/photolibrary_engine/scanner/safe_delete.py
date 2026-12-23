@@ -49,25 +49,54 @@ def safe_delete_original(
         )
 
     quarantine_dest: Path | None = None
-    if mode == "quarantine":
-        stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
-        quarantine_dest = quarantine_dir / f"{stamp}_{ref.source_id[:8]}" / Path(ref.relative_path)
-        quarantine_dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(original_path), str(quarantine_dest))
-    else:
-        send2trash(str(original_path))
+    companion_id: str | None = None
+    companion_path: Path | None = None
+    if ref.motion_type == "apple_live" and ref.live_photo_group_id:
+        with db.connection() as conn:
+            comp_row = conn.execute(
+                """
+                SELECT id FROM media_items
+                WHERE live_photo_group_id = ? AND id != ? AND is_live_companion = 1
+                  AND availability != 'trashed'
+                LIMIT 1;
+                """,
+                (ref.live_photo_group_id, media_id),
+            ).fetchone()
+        if comp_row is not None:
+            companion_id = str(comp_row["id"])
+            comp_ref = repository.get_media_file_ref(companion_id)
+            if comp_ref is not None:
+                companion_path = repository.resolve_original_path(comp_ref)
+
+    def _move_or_trash(file_path: Path, rel_path: str) -> Path | None:
+        if mode == "quarantine":
+            stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
+            dest = quarantine_dir / f"{stamp}_{ref.source_id[:8]}" / Path(rel_path)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(file_path), str(dest))
+            return dest
+        send2trash(str(file_path))
+        return None
+
+    quarantine_dest = _move_or_trash(original_path, ref.relative_path)
+    if companion_path is not None and companion_path.is_file() and companion_id is not None:
+        comp_ref = repository.get_media_file_ref(companion_id)
+        if comp_ref is not None:
+            _move_or_trash(companion_path, comp_ref.relative_path)
 
     now = _utc_now()
+    trashed_ids = [media_id, *([companion_id] if companion_id else [])]
     with db.transaction() as conn:
-        conn.execute(
-            """
-            UPDATE media_items
-            SET availability = 'trashed', updated_at = ?
-            WHERE id = ?;
-            """,
-            (now, media_id),
-        )
-        conn.execute("DELETE FROM duplicate_group_items WHERE media_id = ?;", (media_id,))
+        for tid in trashed_ids:
+            conn.execute(
+                """
+                UPDATE media_items
+                SET availability = 'trashed', updated_at = ?
+                WHERE id = ?;
+                """,
+                (now, tid),
+            )
+            conn.execute("DELETE FROM duplicate_group_items WHERE media_id = ?;", (tid,))
         # Auto-resolve any open duplicate group that now has <= 1 remaining member
         conn.execute(
             """
@@ -99,6 +128,7 @@ def safe_delete_original(
                         "mode": mode,
                         "original_path": str(original_path),
                         "quarantine_path": str(quarantine_dest) if quarantine_dest else None,
+                        "companion_path": str(companion_path) if companion_path else None,
                     }
                 ),
                 now,

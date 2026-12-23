@@ -359,7 +359,7 @@ export function App() {
       <aside className="sidebar" aria-label="Main navigation">
         <div className="brand">
           <div className="brand-mark" aria-hidden="true">
-            <ImageIcon size={19} />
+            <img src="/favicon.svg" alt="" className="brand-mark-img" />
           </div>
           <div>
             <div className="brand-title">PhotoLibrary</div>

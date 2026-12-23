@@ -194,8 +194,9 @@ def test_sync_engine_fast_resync_move_reconcile_live_photos_and_offline(tmp_path
         assert compute_sha256(path) == expected_hash
 
     # Verify unified chronological ordering & EXIF + Live Photo pairing
+    # (3s companion IMG_9000.mov is paired and hidden from the main gallery grid)
     items, total = repo.list_media(limit=20, offset=0)
-    assert total == 4
+    assert total == 3
     assert items[0].file_name == "beach_sunset.jpg"
     assert items[0].source_name == "Device1"
     assert items[0].has_thumb_sm is True
@@ -208,10 +209,25 @@ def test_sync_engine_fast_resync_move_reconcile_live_photos_and_offline(tmp_path
     assert detail.gps_lat is not None and 5.30 < detail.gps_lat < 5.33
     assert detail.gps_lon is not None and 103.12 < detail.gps_lon < 103.14
 
-    live_items = [i for i in items if i.file_name.startswith("IMG_9000")]
-    assert len(live_items) == 2
-    assert live_items[0].live_photo_group_id is not None
-    assert live_items[0].live_photo_group_id == live_items[1].live_photo_group_id
+    live_still = next(i for i in items if i.file_name == "IMG_9000.jpg")
+    assert live_still.live_photo_group_id is not None
+    assert live_still.motion_type == "apple_live"
+    assert live_still.has_motion_video is True
+    with db.connection() as conn:
+        paired_rows = conn.execute(
+            """
+            SELECT file_name, live_photo_group_id, is_live_companion
+            FROM media_items
+            WHERE file_name LIKE 'IMG_9000%'
+            ORDER BY file_name ASC;
+            """
+        ).fetchall()
+    assert len(paired_rows) == 2
+    assert paired_rows[0]["live_photo_group_id"] == paired_rows[1]["live_photo_group_id"]
+    assert {str(r["file_name"]): int(r["is_live_companion"]) for r in paired_rows} == {
+        "IMG_9000.jpg": 0,
+        "IMG_9000.mov": 1,
+    }
 
     # Second sync with no changes must fast-skip everything
     second = engine.sync_sources()

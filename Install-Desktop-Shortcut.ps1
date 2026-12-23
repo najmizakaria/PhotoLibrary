@@ -43,8 +43,12 @@ function New-PhotoLibraryShortcut {
     $Shortcut.Arguments = "`"$SilentLauncher`""
     $Shortcut.WorkingDirectory = $RootDir
     $Shortcut.Description = "PhotoLibrary — Local-First Privacy-Respecting Media Manager"
-    # Use crisp built-in Windows Photo/Image icon
-    $Shortcut.IconLocation = "$env:SystemRoot\System32\imageres.dll,67"
+    $CustomIcon = Join-Path $RootDir "assets\photolibrary.ico"
+    if (Test-Path $CustomIcon) {
+        $Shortcut.IconLocation = "$CustomIcon,0"
+    } else {
+        $Shortcut.IconLocation = "$env:SystemRoot\System32\imageres.dll,67"
+    }
     $Shortcut.Save()
     Write-Host "Created shortcut: $ShortcutPath" -ForegroundColor Green
 }
