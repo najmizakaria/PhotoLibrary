@@ -179,6 +179,19 @@ class VideoKeyframeVectorStore:
         )
         return ranked[:top_k]
 
+    def remove_keys(self, vector_keys: list[int]) -> int:
+        if not vector_keys:
+            return 0
+        removed = 0
+        with self._lock:
+            for key in vector_keys:
+                if key in self._index:
+                    self._index.remove(key)
+                    removed += 1
+            if removed:
+                self.save()
+        return removed
+
     def save(self) -> None:
         with self._lock:
             self._index_path.parent.mkdir(parents=True, exist_ok=True)

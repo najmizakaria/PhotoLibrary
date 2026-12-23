@@ -143,6 +143,19 @@ class VectorStore:
             self.save()
             return True
 
+    def remove_keys(self, vector_keys: list[int]) -> int:
+        if not vector_keys:
+            return 0
+        removed = 0
+        with self._lock:
+            for key in vector_keys:
+                if key in self._index:
+                    self._index.remove(key)
+                    removed += 1
+            if removed:
+                self.save()
+        return removed
+
     def search(
         self,
         query_vector: np.ndarray,

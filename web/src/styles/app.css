@@ -496,6 +496,45 @@ select:focus-visible {
   background: var(--bg-card);
 }
 
+.source-item-stack {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 12px;
+}
+
+.source-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.source-confirm-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--danger-soft);
+  border: 1px solid rgba(239, 68, 68, 0.35);
+}
+
+.source-confirm-text {
+  font-size: 13px;
+  color: var(--text-primary);
+  flex: 1;
+  min-width: 240px;
+}
+
+.source-confirm-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
 .source-main {
   display: flex;
   align-items: center;

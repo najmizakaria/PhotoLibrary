@@ -253,11 +253,14 @@ export function App() {
     setBusy(true);
     setFeedback(null);
     try {
-      await engineApi.unregisterSource(source.id);
+      await engineApi.unregisterSource(source.id, true);
       await loadAll();
       setFeedback({
         kind: "success",
-        text: `Unregistered "${source.name}". Original files on disk were untouched.`,
+        text:
+          source.media_count > 0
+            ? `Unregistered "${source.name}" and cleared ${source.media_count.toLocaleString()} catalog record(s). Your original files on disk were NOT touched.`
+            : `Unregistered "${source.name}". Original files on disk were untouched.`,
       });
     } catch (err) {
       setFeedback({

@@ -381,6 +381,15 @@ async def create_source(
     )
     final_path = str(resolved_path) if resolved_path is not None else root_path
 
+    existing_same_path = request.app.state.repository.find_source_by_path(final_path)
+    if existing_same_path is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"This folder is already registered under source '{existing_same_path.name}'."
+            ),
+        )
+
     try:
         record = request.app.state.repository.create_source(
             name=payload.name,
@@ -409,7 +418,59 @@ async def create_source(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[SessionAuth],
 )
-async def delete_source(source_id: str, request: Request) -> None:
+async def delete_source(
+    source_id: str,
+    request: Request,
+    force: bool = Query(default=False),
+) -> None:
+    if force:
+        sync_state = request.app.state.sync_manager.get_snapshot().state
+        ai_state = request.app.state.ai_manager.get_snapshot().state
+        active_states = {"running", "downloading", "paused", "paused_battery", "cancelling"}
+        if sync_state in active_states or ai_state in active_states:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Wait for or cancel the active Sync/AI job before unregistering a source.",
+            )
+
+        cleanup = request.app.state.repository.unregister_source_with_media(source_id)
+        if cleanup is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Source '{source_id}' not found.",
+            )
+
+        def _cleanup_derived_artifacts() -> None:
+            request.app.state.vector_store.remove_keys(cleanup.photo_vector_keys)
+            request.app.state.video_vector_store.remove_keys(cleanup.video_vector_keys)
+            if cleanup.face_embedding_refs:
+                request.app.state.biometric_store.remove_many(cleanup.face_embedding_refs)
+
+            cfg = request.app.state.config
+            thumbs_root = cfg.thumbnails_dir.resolve()
+            previews_root = cfg.video_previews_dir.resolve()
+            crops_root = cfg.face_crops_dir.resolve()
+
+            for rel in cleanup.thumb_relpaths:
+                cand = (thumbs_root / rel).resolve()
+                if cand.is_relative_to(thumbs_root):
+                    cand.unlink(missing_ok=True)
+            for rel in cleanup.preview_relpaths:
+                cand = (previews_root / rel).resolve()
+                if cand.is_relative_to(previews_root):
+                    cand.unlink(missing_ok=True)
+            for fid in cleanup.face_ids:
+                cand = (crops_root / f"{fid}.webp").resolve()
+                if cand.is_relative_to(crops_root):
+                    cand.unlink(missing_ok=True)
+
+        await asyncio.to_thread(_cleanup_derived_artifacts)
+        await request.app.state.event_hub.publish(
+            "source.unregistered",
+            {"id": source_id, "removed_media_count": len(cleanup.media_ids)},
+        )
+        return
+
     try:
         removed = request.app.state.repository.delete_source(source_id)
     except sqlite3.IntegrityError as exc:

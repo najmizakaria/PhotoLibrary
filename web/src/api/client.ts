@@ -130,8 +130,9 @@ export const engineApi = {
     });
   },
 
-  unregisterSource(sourceId: string): Promise<void> {
-    return requestJson<void>(`/api/v1/sources/${encodeURIComponent(sourceId)}`, {
+  unregisterSource(sourceId: string, force = false): Promise<void> {
+    const query = force ? "?force=true" : "";
+    return requestJson<void>(`/api/v1/sources/${encodeURIComponent(sourceId)}${query}`, {
       method: "DELETE",
     });
   },

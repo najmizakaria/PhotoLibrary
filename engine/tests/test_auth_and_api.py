@@ -115,6 +115,64 @@ def test_sources_registration_and_offline_detection(
     assert online_dir.exists()
 
 
+def test_duplicate_folder_guard_and_force_unregister_preserves_originals(
+    client: TestClient,
+    auth_headers: dict[str, str],
+    tmp_path: Path,
+) -> None:
+    from PIL import Image
+
+    from photolibrary_engine.scanner.sync import SyncEngine
+
+    folder = tmp_path / "Originals" / "uwu"
+    folder.mkdir(parents=True)
+    photo = folder / "IMG_001.jpg"
+    Image.new("RGB", (320, 240), color=(90, 140, 210)).save(photo, format="JPEG")
+    original_bytes = photo.read_bytes()
+
+    resp1 = client.post(
+        "/api/v1/sources",
+        headers=auth_headers,
+        json={"name": "uwu", "source_type": "managed", "root_path": str(folder)},
+    )
+    assert resp1.status_code == 201
+    source_id = resp1.json()["id"]
+
+    # Registering the exact same folder under a different name must be blocked cleanly
+    dup_path = client.post(
+        "/api/v1/sources",
+        headers=auth_headers,
+        json={"name": "Imposter", "source_type": "managed", "root_path": str(folder)},
+    )
+    assert dup_path.status_code == 409
+    assert "uwu" in dup_path.json()["detail"]
+
+    # Sync so the source has indexed media + cached thumbnails
+    SyncEngine(
+        db=client.app.state.db,
+        thumbnails_dir=client.app.state.config.thumbnails_dir,
+    ).sync_sources(source_id=source_id)
+    assert client.get("/api/v1/media", headers=auth_headers).json()["total"] == 1
+    assert len(list(client.app.state.config.thumbnails_dir.rglob("*.webp"))) >= 1
+
+    # Unconfirmed DELETE stays blocked with 409
+    blocked = client.delete(f"/api/v1/sources/{source_id}", headers=auth_headers)
+    assert blocked.status_code == 409
+
+    # Confirmed force=true removes catalog, FTS, and cached thumbs while preserving originals
+    forced = client.delete(f"/api/v1/sources/{source_id}?force=true", headers=auth_headers)
+    assert forced.status_code == 204
+    assert client.get("/api/v1/sources", headers=auth_headers).json() == []
+    assert client.get("/api/v1/media", headers=auth_headers).json()["total"] == 0
+    assert list(client.app.state.config.thumbnails_dir.rglob("*.webp")) == []
+    with client.app.state.db.connection() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM media_fts;").fetchone()[0] == 0
+
+    # Original file on disk must remain 100% untouched byte-for-byte
+    assert photo.is_file()
+    assert photo.read_bytes() == original_bytes
+
+
 def test_websocket_auth_and_ping_pong(
     client: TestClient,
     session_token: str,

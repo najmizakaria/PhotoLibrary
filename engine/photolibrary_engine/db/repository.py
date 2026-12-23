@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 import uuid
@@ -53,6 +54,19 @@ class SourceRecord:
     created_at: str
     updated_at: str
     media_count: int = 0
+
+
+@dataclass(frozen=True)
+class SourceUnregisterCleanup:
+    source_id: str
+    source_name: str
+    media_ids: list[str]
+    thumb_relpaths: list[str]
+    preview_relpaths: list[str]
+    photo_vector_keys: list[int]
+    video_vector_keys: list[int]
+    face_ids: list[str]
+    face_embedding_refs: list[str]
 
 
 @dataclass(frozen=True)
@@ -431,8 +445,16 @@ class CatalogRepository:
             media_count=0,
         )
 
+    def find_source_by_path(self, root_path: str) -> SourceRecord | None:
+        """Return an existing source pointing to the same normalized folder path, if any."""
+        target = os.path.normcase(os.path.normpath(root_path.strip()))
+        for src in self.list_sources():
+            if os.path.normcase(os.path.normpath(src.root_path.strip())) == target:
+                return src
+        return None
+
     def delete_source(self, source_id: str) -> bool:
-        """Unregister a source record without touching any original files on disk."""
+        """Unregister an empty source record without touching any original files on disk."""
         now = _utc_now_iso()
         with self._db.transaction() as conn:
             cursor = conn.execute("DELETE FROM sources WHERE id = ?;", (source_id,))
@@ -446,6 +468,168 @@ class CatalogRepository:
                 ("source.unregistered", "source", source_id, json.dumps({}), now),
             )
             return True
+
+    def unregister_source_with_media(self, source_id: str) -> SourceUnregisterCleanup | None:
+        """Remove a source and all its catalog records without touching original files on disk."""
+        now = _utc_now_iso()
+        with self._db.transaction() as conn:
+            src_row = conn.execute(
+                "SELECT id, name FROM sources WHERE id = ?;",
+                (source_id,),
+            ).fetchone()
+            if src_row is None:
+                return None
+            source_name = str(src_row["name"])
+
+            media_rows = conn.execute(
+                """
+                SELECT id, thumb_sm_relpath, thumb_md_relpath,
+                       video_sprite_relpath, motion_video_relpath
+                FROM media_items
+                WHERE source_id = ?;
+                """,
+                (source_id,),
+            ).fetchall()
+
+            media_ids: list[str] = []
+            thumb_relpaths: list[str] = []
+            preview_relpaths: list[str] = []
+            for row in media_rows:
+                media_ids.append(str(row["id"]))
+                if row["thumb_sm_relpath"]:
+                    thumb_relpaths.append(str(row["thumb_sm_relpath"]))
+                if row["thumb_md_relpath"]:
+                    thumb_relpaths.append(str(row["thumb_md_relpath"]))
+                if row["video_sprite_relpath"]:
+                    preview_relpaths.append(str(row["video_sprite_relpath"]))
+                if row["motion_video_relpath"]:
+                    preview_relpaths.append(str(row["motion_video_relpath"]))
+
+            pv_rows = conn.execute(
+                """
+                SELECT mv.vector_key
+                FROM media_vectors mv
+                JOIN media_items m ON m.id = mv.media_id
+                WHERE m.source_id = ?;
+                """,
+                (source_id,),
+            ).fetchall()
+            photo_vector_keys = [int(r["vector_key"]) for r in pv_rows]
+
+            kf_rows = conn.execute(
+                """
+                SELECT vk.vector_id, vk.frame_thumb_relpath
+                FROM video_keyframes vk
+                JOIN media_items m ON m.id = vk.media_id
+                WHERE m.source_id = ?;
+                """,
+                (source_id,),
+            ).fetchall()
+            video_vector_keys = [
+                int(r["vector_id"]) for r in kf_rows if r["vector_id"] is not None
+            ]
+            for r in kf_rows:
+                if r["frame_thumb_relpath"]:
+                    preview_relpaths.append(str(r["frame_thumb_relpath"]))
+
+            face_rows = conn.execute(
+                """
+                SELECT fd.id, fd.embedding_ref
+                FROM face_detections fd
+                JOIN media_items m ON m.id = fd.media_id
+                WHERE m.source_id = ?;
+                """,
+                (source_id,),
+            ).fetchall()
+            face_ids = [str(r["id"]) for r in face_rows]
+            face_embedding_refs = [
+                str(r["embedding_ref"]) for r in face_rows if r["embedding_ref"]
+            ]
+
+            # Remove FTS5 entries in chunks (virtual table has no FK cascade)
+            chunk_size = 450
+            for idx in range(0, len(media_ids), chunk_size):
+                chunk = media_ids[idx : idx + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                conn.execute(
+                    f"DELETE FROM media_fts WHERE media_id IN ({placeholders});",
+                    chunk,
+                )
+
+            # Deleting media_items cascades cleanly to EXIF, pipeline, albums, faces,
+            # keyframes, memories, duplicate_group_items, and media_vectors.
+            conn.execute("DELETE FROM media_items WHERE source_id = ?;", (source_id,))
+
+            # Rotate or clear any person cover_face_id pointing at a removed face
+            conn.execute(
+                """
+                UPDATE people
+                SET cover_face_id = (
+                    SELECT fd.id FROM face_detections fd
+                    WHERE fd.person_id = people.id
+                      AND fd.assignment_source != 'user_ignored'
+                    ORDER BY fd.det_confidence DESC
+                    LIMIT 1
+                ),
+                updated_at = ?
+                WHERE cover_face_id IS NOT NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM face_detections fd WHERE fd.id = people.cover_face_id
+                  );
+                """,
+                (now,),
+            )
+
+            # Auto-resolve any open duplicate group left with <= 1 remaining item
+            conn.execute(
+                """
+                UPDATE duplicate_groups
+                SET status = 'resolved', updated_at = ?
+                WHERE status = 'open'
+                  AND id IN (
+                      SELECT g.id
+                      FROM duplicate_groups g
+                      LEFT JOIN duplicate_group_items i ON i.group_id = g.id
+                      WHERE g.status = 'open'
+                      GROUP BY g.id
+                      HAVING COUNT(i.media_id) <= 1
+                  );
+                """,
+                (now,),
+            )
+
+            conn.execute("DELETE FROM sources WHERE id = ?;", (source_id,))
+            conn.execute(
+                """
+                INSERT INTO audit_log (action, target_type, target_id, details_json, created_at)
+                VALUES (?, ?, ?, ?, ?);
+                """,
+                (
+                    "source.unregistered",
+                    "source",
+                    source_id,
+                    json.dumps(
+                        {
+                            "name": source_name,
+                            "force": True,
+                            "removed_media_count": len(media_ids),
+                        }
+                    ),
+                    now,
+                ),
+            )
+
+        return SourceUnregisterCleanup(
+            source_id=source_id,
+            source_name=source_name,
+            media_ids=media_ids,
+            thumb_relpaths=thumb_relpaths,
+            preview_relpaths=preview_relpaths,
+            photo_vector_keys=photo_vector_keys,
+            video_vector_keys=video_vector_keys,
+            face_ids=face_ids,
+            face_embedding_refs=face_embedding_refs,
+        )
 
     def list_media(
         self,

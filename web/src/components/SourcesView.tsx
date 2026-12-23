@@ -33,6 +33,7 @@ export function SourcesView({
   const [rootPath, setRootPath] = useState("");
   const [picking, setPicking] = useState(false);
   const [showImport, setShowImport] = useState(false);
+  const [confirmUnregisterId, setConfirmUnregisterId] = useState<string | null>(null);
 
   const isSyncActive =
     sync.state === "running" || sync.state === "paused" || sync.state === "cancelling";
@@ -200,65 +201,106 @@ export function SourcesView({
           <div className="source-list">
             {sources.map((source) => {
               const online = source.status === "online" || source.status === "scanning";
+              const confirming = confirmUnregisterId === source.id;
               return (
-                <article key={source.id} className="source-item">
-                  <div className="source-main">
-                    <div className="source-icon" aria-hidden="true">
-                      {source.source_type === "external" ? (
-                        <HardDrive size={19} />
-                      ) : (
-                        <Folder size={19} />
-                      )}
-                    </div>
-                    <div style={{ minWidth: 0 }}>
-                      <div className="source-heading">
-                        <span>{source.name}</span>
-                        <span className={`pill ${online ? "pill-online" : "pill-offline"}`}>
-                          {source.status.toUpperCase()}
-                        </span>
-                        <span className="nav-pill">
-                          {source.media_count.toLocaleString()} item(s)
-                        </span>
-                        {source.volume_label && (
-                          <span className="nav-pill">Vol: {source.volume_label}</span>
+                <article key={source.id} className="source-item source-item-stack">
+                  <div className="source-item-top">
+                    <div className="source-main">
+                      <div className="source-icon" aria-hidden="true">
+                        {source.source_type === "external" ? (
+                          <HardDrive size={19} />
+                        ) : (
+                          <Folder size={19} />
                         )}
                       </div>
-                      <div className="source-path">{source.root_path}</div>
-                      {source.last_scan_completed_at && (
-                        <div className="source-meta">
-                          Last synced:{" "}
-                          {new Date(source.last_scan_completed_at).toLocaleString()}
+                      <div style={{ minWidth: 0 }}>
+                        <div className="source-heading">
+                          <span>{source.name}</span>
+                          <span className={`pill ${online ? "pill-online" : "pill-offline"}`}>
+                            {source.status.toUpperCase()}
+                          </span>
+                          <span className="nav-pill">
+                            {source.media_count.toLocaleString()} item(s)
+                          </span>
+                          {source.volume_label && (
+                            <span className="nav-pill">Vol: {source.volume_label}</span>
+                          )}
                         </div>
-                      )}
+                        <div className="source-path">{source.root_path}</div>
+                        {source.last_scan_completed_at && (
+                          <div className="source-meta">
+                            Last synced:{" "}
+                            {new Date(source.last_scan_completed_at).toLocaleString()}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="source-actions">
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => onSyncSource(source.id)}
+                        disabled={isSyncActive}
+                      >
+                        <RefreshCw size={14} aria-hidden="true" />
+                        Sync
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-danger-ghost"
+                        onClick={() => {
+                          if (source.media_count === 0) {
+                            void onUnregister(source);
+                          } else {
+                            setConfirmUnregisterId(confirming ? null : source.id);
+                          }
+                        }}
+                        disabled={busy || isSyncActive}
+                        aria-label={`Unregister ${source.name}`}
+                        title={
+                          isSyncActive
+                            ? "Wait for active sync to finish before unregistering"
+                            : "Unregister source from PhotoLibrary (original files on disk stay untouched)"
+                        }
+                      >
+                        <Trash2 size={15} aria-hidden="true" />
+                        Unregister
+                      </button>
                     </div>
                   </div>
 
-                  <div className="source-actions">
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      onClick={() => onSyncSource(source.id)}
-                      disabled={isSyncActive}
-                    >
-                      <RefreshCw size={14} aria-hidden="true" />
-                      Sync
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-danger-ghost"
-                      onClick={() => onUnregister(source)}
-                      disabled={busy || source.media_count > 0}
-                      aria-label={`Unregister ${source.name}`}
-                      title={
-                        source.media_count > 0
-                          ? "Sources with indexed media stay protected from accidental removal"
-                          : "Unregister source (keeps original files untouched)"
-                      }
-                    >
-                      <Trash2 size={15} aria-hidden="true" />
-                      Unregister
-                    </button>
-                  </div>
+                  {confirming && (
+                    <div className="source-confirm-bar" role="alert">
+                      <div className="source-confirm-text">
+                        Remove <strong>{source.name}</strong> (
+                        {source.media_count.toLocaleString()} indexed item(s)) from PhotoLibrary?
+                        Your original files in <code>{source.root_path}</code> will{" "}
+                        <strong>NOT</strong> be deleted.
+                      </div>
+                      <div className="source-confirm-actions">
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={busy}
+                          onClick={() => setConfirmUnregisterId(null)}
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-danger"
+                          disabled={busy || isSyncActive}
+                          onClick={async () => {
+                            await onUnregister(source);
+                            setConfirmUnregisterId(null);
+                          }}
+                        >
+                          Confirm Unregister
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </article>
               );
             })}
