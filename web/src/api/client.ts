@@ -20,6 +20,10 @@ import type {
   MediaPatch,
   MediaSource,
   MediaType,
+  MemoryDetail,
+  MemoryGenerateResult,
+  MemoryItem,
+  MemoryType,
   Person,
   SmartAlbumFilter,
   SourceType,
@@ -79,6 +83,10 @@ export function mediaThumbUrl(mediaId: string, size: "sm" | "md"): string {
 
 export function mediaOriginalUrl(mediaId: string): string {
   return `/api/v1/media/${encodeURIComponent(mediaId)}/original`;
+}
+
+export function mediaSpriteUrl(mediaId: string): string {
+  return `/api/v1/media/${encodeURIComponent(mediaId)}/sprite`;
 }
 
 export function faceCropUrl(faceId: string): string {
@@ -409,13 +417,22 @@ export const engineApi = {
     });
   },
 
-  reclusterPeople(): Promise<{
+  reclusterPeople(
+    rebuildAuto = false,
+    simThreshold = 0.58,
+  ): Promise<{
     faces_considered: number;
     assigned_to_existing: number;
     new_people_created: number;
     total_people: number;
   }> {
-    return requestJson("/api/v1/people/recluster", { method: "POST" });
+    return requestJson("/api/v1/people/recluster", {
+      method: "POST",
+      body: JSON.stringify({
+        rebuild_auto: rebuildAuto,
+        sim_threshold: simThreshold,
+      }),
+    });
   },
 
   purgeBiometrics(): Promise<{
@@ -427,6 +444,50 @@ export const engineApi = {
       method: "POST",
       body: JSON.stringify({ confirm: true }),
     });
+  },
+
+  // --- Memories & Auto-Collections (Milestone 5) ---
+
+  listMemories(includeDismissed = false, memoryType?: MemoryType | null): Promise<MemoryItem[]> {
+    const params = new URLSearchParams();
+    if (includeDismissed) params.set("include_dismissed", "true");
+    if (memoryType) params.set("memory_type", memoryType);
+    const qs = params.toString();
+    return requestJson<MemoryItem[]>(`/api/v1/memories${qs ? `?${qs}` : ""}`);
+  },
+
+  generateMemories(): Promise<MemoryGenerateResult> {
+    return requestJson<MemoryGenerateResult>("/api/v1/memories/generate", {
+      method: "POST",
+    });
+  },
+
+  getMemoryDetail(memoryId: string): Promise<MemoryDetail> {
+    return requestJson<MemoryDetail>(`/api/v1/memories/${encodeURIComponent(memoryId)}`);
+  },
+
+  updateMemory(
+    memoryId: string,
+    patch: {
+      title?: string;
+      subtitle?: string | null;
+      start_date?: string | null;
+      end_date?: string | null;
+      cover_media_id?: string | null;
+      is_dismissed?: boolean;
+    },
+  ): Promise<MemoryItem> {
+    return requestJson<MemoryItem>(`/api/v1/memories/${encodeURIComponent(memoryId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    });
+  },
+
+  removeMemoryItem(memoryId: string, mediaId: string): Promise<void> {
+    return requestJson<void>(
+      `/api/v1/memories/${encodeURIComponent(memoryId)}/items/${encodeURIComponent(mediaId)}`,
+      { method: "DELETE" },
+    );
   },
 
   pickFolder(): Promise<FolderPickResult> {

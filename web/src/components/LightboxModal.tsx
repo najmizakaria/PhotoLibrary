@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Check,
   ChevronLeft,
@@ -25,6 +25,7 @@ interface LightboxModalProps {
   index: number;
   albums: Album[];
   safeDeleteMode: SafeDeleteMode;
+  initialTimestampMs?: number | null;
   onClose: () => void;
   onNavigate: (nextIndex: number) => void;
   onMediaChanged: () => void;
@@ -79,11 +80,13 @@ export function LightboxModal({
   index,
   albums,
   safeDeleteMode,
+  initialTimestampMs = null,
   onClose,
   onNavigate,
   onMediaChanged,
 }: LightboxModalProps) {
   const item = items[index];
+  const seekAppliedRef = useRef(false);
   const [detail, setDetail] = useState<MediaDetail | null>(null);
   const [showInfo, setShowInfo] = useState(true);
   const [zoomed, setZoomed] = useState(false);
@@ -126,6 +129,7 @@ export function LightboxModal({
     setConfirmTrash(false);
     setDrawerMsg(null);
     setDetail(null);
+    seekAppliedRef.current = false;
     void loadDetail(item.id);
   }, [item.id]);
 
@@ -287,6 +291,13 @@ export function LightboxModal({
               {locationLine}
             </span>
           )}
+          {item.media_type === "video" &&
+            initialTimestampMs !== null &&
+            initialTimestampMs > 0 && (
+              <span className="lightbox-meta-pill">
+                Jumped to {formatDuration(initialTimestampMs)}
+              </span>
+            )}
           {isOffline && (
             <span className="lightbox-offline-pill">
               <WifiOff size={13} aria-hidden="true" />
@@ -369,13 +380,31 @@ export function LightboxModal({
               </div>
             ) : (
               <video
-                key={item.id}
+                key={`${item.id}-${initialTimestampMs ?? 0}`}
                 className="lightbox-video"
                 src={mediaOriginalUrl(item.id)}
                 poster={item.has_thumb_md ? mediaThumbUrl(item.id, "md") : undefined}
                 controls
                 autoPlay
                 playsInline
+                onLoadedMetadata={(e) => {
+                  if (
+                    !seekAppliedRef.current &&
+                    initialTimestampMs !== null &&
+                    initialTimestampMs > 0
+                  ) {
+                    seekAppliedRef.current = true;
+                    const targetSec = initialTimestampMs / 1000;
+                    if (
+                      Number.isFinite(e.currentTarget.duration) &&
+                      targetSec < e.currentTarget.duration
+                    ) {
+                      e.currentTarget.currentTime = targetSec;
+                    } else if (!Number.isFinite(e.currentTarget.duration)) {
+                      e.currentTarget.currentTime = targetSec;
+                    }
+                  }
+                }}
               />
             )
           ) : (

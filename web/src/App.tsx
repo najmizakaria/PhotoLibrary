@@ -31,6 +31,7 @@ import type {
 } from "./api/types";
 import { AlbumsView } from "./components/AlbumsView";
 import { DuplicatesView } from "./components/DuplicatesView";
+import { MemoriesView } from "./components/MemoriesView";
 import { OverviewView } from "./components/OverviewView";
 import { PeopleView } from "./components/PeopleView";
 import { PhotosView } from "./components/PhotosView";
@@ -42,6 +43,7 @@ type TabId =
   | "photos"
   | "search"
   | "people"
+  | "memories"
   | "albums"
   | "duplicates"
   | "sources"
@@ -410,6 +412,15 @@ export function App() {
           <button
             type="button"
             className="nav-button"
+            aria-current={tab === "memories" ? "page" : undefined}
+            onClick={() => handleTabChange("memories")}
+          >
+            <Sparkles size={18} aria-hidden="true" />
+            Memories
+          </button>
+          <button
+            type="button"
+            className="nav-button"
             aria-current={tab === "albums" || Boolean(activeAlbum) ? "page" : undefined}
             onClick={() => handleTabChange("albums")}
           >
@@ -456,15 +467,6 @@ export function App() {
           >
             <SlidersHorizontal size={18} aria-hidden="true" />
             Settings
-          </button>
-        </nav>
-
-        <nav className="nav-section" aria-label="Upcoming milestones">
-          <div className="nav-section-label">Coming Next</div>
-          <button type="button" className="nav-button" disabled>
-            <Sparkles size={18} aria-hidden="true" />
-            Memories
-            <span className="nav-pill">M5</span>
           </button>
         </nav>
 
@@ -571,6 +573,13 @@ export function App() {
                 onResumeAi={() => void handleResumeAi()}
                 onCancelAi={() => void handleCancelAi()}
                 onRefreshAi={() => void refreshAi()}
+                onLibraryChanged={() => void loadAll()}
+              />
+            )}
+            {tab === "memories" && (
+              <MemoriesView
+                albums={albums}
+                safeDeleteMode={status.settings.safe_delete_mode}
                 onLibraryChanged={() => void loadAll()}
               />
             )}

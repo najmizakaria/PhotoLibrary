@@ -23,10 +23,13 @@ from ..db.repository import (
     FaceDetectionRecord,
     MediaDetailRecord,
     MediaGridItem,
+    MemoryRecord,
     PersonRecord,
     SourceRecord,
 )
 from ..media import detect_optional_media_tools, generate_thumbnails
+from ..media.memories import generate_memories
+from ..media.video_intel import generate_video_sprite
 from ..scanner import resolve_source_location
 from ..scanner.duplicates import scan_duplicates
 from ..scanner.importer import execute_import, preview_import
@@ -69,12 +72,18 @@ from .schemas import (
     MediaItemResponse,
     MediaListResponse,
     MediaPatchRequest,
+    MemoryDetailResponse,
+    MemoryGenerateResponse,
+    MemoryPatchRequest,
+    MemoryResponse,
+    MemoryTypeLiteral,
     ParsedChipResponse,
     PeopleMergeRequest,
     PersonPatchRequest,
     PersonResponse,
     PurgeBiometricsRequest,
     PurgeBiometricsResponse,
+    ReclusterRequest,
     ReclusterResponse,
     SettingsPatchRequest,
     ShutdownResponse,
@@ -127,6 +136,8 @@ def _to_media_item_response(item: MediaGridItem) -> MediaItemResponse:
         thumbhash=item.thumbhash,
         has_thumb_sm=item.has_thumb_sm,
         has_thumb_md=item.has_thumb_md,
+        has_video_sprite=item.has_video_sprite,
+        video_sprite_frames=item.video_sprite_frames,
         is_favorite=item.is_favorite,
         is_hidden=item.is_hidden,
         availability=item.availability,  # type: ignore[arg-type]
@@ -164,6 +175,23 @@ def _to_person_response(person: PersonRecord) -> PersonResponse:
         photo_count=person.photo_count,
         created_at=person.created_at,
         updated_at=person.updated_at,
+    )
+
+
+def _to_memory_response(mem: MemoryRecord) -> MemoryResponse:
+    return MemoryResponse(
+        id=mem.id,
+        memory_type=mem.memory_type,  # type: ignore[arg-type]
+        title=mem.title,
+        subtitle=mem.subtitle,
+        start_date=mem.start_date,
+        end_date=mem.end_date,
+        cover_media_id=mem.cover_media_id,
+        is_user_edited=mem.is_user_edited,
+        is_dismissed=mem.is_dismissed,
+        item_count=mem.item_count,
+        created_at=mem.created_at,
+        updated_at=mem.updated_at,
     )
 
 
@@ -642,6 +670,61 @@ async def get_media_thumbnail(
     )
 
 
+@router.get("/media/{media_id}/sprite", dependencies=[SessionAuth])
+async def get_media_video_sprite(media_id: str, request: Request) -> FileResponse:
+    """Serve cached video hover-scrub storyboard WebP sprite (generating on-the-fly if online)."""
+    repo = request.app.state.repository
+    ref = repo.get_media_file_ref(media_id)
+    if ref is None or ref.media_type != "video":
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Video item not found.")
+
+    previews_dir: Path = request.app.state.config.video_previews_dir
+    if ref.video_sprite_relpath:
+        cached = (previews_dir / ref.video_sprite_relpath).resolve()
+        if cached.is_file():
+            frames = ref.video_sprite_frames or 10
+            return FileResponse(
+                cached,
+                media_type="image/webp",
+                headers={
+                    "Cache-Control": "private, max-age=31536000, immutable",
+                    "X-Sprite-Frames": str(frames),
+                    "Access-Control-Expose-Headers": "X-Sprite-Frames",
+                },
+            )
+
+    original_path = repo.resolve_original_path(ref)
+    if original_path is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Video sprite unavailable and original drive is offline.",
+        )
+
+    sprite = await asyncio.to_thread(
+        generate_video_sprite,
+        media_id=media_id,
+        video_path=original_path,
+        duration_ms=ref.duration_ms,
+        video_previews_dir=previews_dir,
+    )
+    if sprite is None or not (previews_dir / sprite.relpath).is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Unable to generate video storyboard sprite.",
+        )
+
+    repo.update_video_sprite(media_id, sprite.relpath, sprite.frame_count)
+    return FileResponse(
+        previews_dir / sprite.relpath,
+        media_type="image/webp",
+        headers={
+            "Cache-Control": "private, max-age=31536000, immutable",
+            "X-Sprite-Frames": str(sprite.frame_count),
+            "Access-Control-Expose-Headers": "X-Sprite-Frames",
+        },
+    )
+
+
 @router.get("/media/{media_id}/original", dependencies=[SessionAuth])
 def get_media_original(media_id: str, request: Request) -> FileResponse:
     """Stream the original read-only photo or video (supports HTTP Range for video seeking)."""
@@ -950,6 +1033,7 @@ async def hybrid_search(
                 vector_similarity=h.vector_similarity,
                 fts_matched=h.fts_matched,
                 match_reasons=h.match_reasons,
+                matched_timestamp_ms=h.matched_timestamp_ms,
             )
             for h in result.hits
         ],
@@ -1066,11 +1150,18 @@ def get_face_crop(face_id: str, request: Request) -> FileResponse:
 
 
 @router.post("/people/recluster", response_model=ReclusterResponse, dependencies=[SessionAuth])
-async def recluster_people(request: Request) -> ReclusterResponse:
+async def recluster_people(
+    request: Request,
+    payload: ReclusterRequest | None = None,
+) -> ReclusterResponse:
+    rebuild_auto = payload.rebuild_auto if payload is not None else False
+    sim_threshold = payload.sim_threshold if payload is not None else 0.58
     summary = await asyncio.to_thread(
         cluster_faces,
         request.app.state.db,
         request.app.state.biometric_store,
+        sim_threshold=sim_threshold,
+        rebuild_auto=rebuild_auto,
     )
     return ReclusterResponse(
         faces_considered=summary.faces_considered,
@@ -1104,6 +1195,95 @@ async def purge_biometrics(
     )
     await request.app.state.event_hub.publish("biometrics.purged", counts)
     return PurgeBiometricsResponse(**counts)
+
+
+# --- Milestone 5: Memories & Auto-Collections ---
+
+
+@router.get("/memories", response_model=list[MemoryResponse], dependencies=[SessionAuth])
+def list_memories(
+    request: Request,
+    include_dismissed: bool = False,
+    memory_type: MemoryTypeLiteral | None = None,
+) -> list[MemoryResponse]:
+    items = request.app.state.repository.list_memories(
+        include_dismissed=include_dismissed,
+        memory_type=memory_type,
+    )
+    return [_to_memory_response(m) for m in items]
+
+
+@router.post(
+    "/memories/generate",
+    response_model=MemoryGenerateResponse,
+    dependencies=[SessionAuth],
+)
+async def generate_memories_route(request: Request) -> MemoryGenerateResponse:
+    summary = await asyncio.to_thread(generate_memories, request.app.state.db)
+    resp = MemoryGenerateResponse(
+        created=summary.created,
+        updated=summary.updated,
+        skipped_dismissed=summary.skipped_dismissed,
+        total_active=summary.total_active,
+    )
+    await request.app.state.event_hub.publish("memories.generated", resp.model_dump(mode="json"))
+    return resp
+
+
+@router.get(
+    "/memories/{memory_id}",
+    response_model=MemoryDetailResponse,
+    dependencies=[SessionAuth],
+)
+def get_memory_detail(memory_id: str, request: Request) -> MemoryDetailResponse:
+    detail = request.app.state.repository.get_memory_detail(memory_id)
+    if detail is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Memory '{memory_id}' not found.",
+        )
+    return MemoryDetailResponse(
+        memory=_to_memory_response(detail.memory),
+        items=[_to_media_item_response(item) for item in detail.items],
+    )
+
+
+@router.patch(
+    "/memories/{memory_id}",
+    response_model=MemoryResponse,
+    dependencies=[SessionAuth],
+)
+async def patch_memory(
+    memory_id: str,
+    payload: MemoryPatchRequest,
+    request: Request,
+) -> MemoryResponse:
+    updates = payload.model_dump(exclude_unset=True)
+    updated = request.app.state.repository.update_memory(memory_id, updates)
+    if updated is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Memory '{memory_id}' not found.",
+        )
+    resp = _to_memory_response(updated)
+    await request.app.state.event_hub.publish("memory.updated", resp.model_dump(mode="json"))
+    return resp
+
+
+@router.delete(
+    "/memories/{memory_id}/items/{media_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[SessionAuth],
+)
+async def remove_memory_item(memory_id: str, media_id: str, request: Request) -> None:
+    if not request.app.state.repository.remove_item_from_memory(memory_id, media_id):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Memory item not found.",
+        )
+    await request.app.state.event_hub.publish(
+        "memory.item_removed", {"memory_id": memory_id, "media_id": media_id}
+    )
 
 
 # --- System Helpers ---

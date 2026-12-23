@@ -1,6 +1,15 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type MouseEvent,
+} from "react";
 import {
   ArrowLeft,
+  ArrowRight,
   Check,
   Eye,
   EyeOff,
@@ -60,6 +69,19 @@ export function PeopleView({
   const [personFaces, setPersonFaces] = useState<FaceDetection[]>([]);
   const [nameDraft, setNameDraft] = useState("");
   const [selectedFaceIds, setSelectedFaceIds] = useState<Set<string>>(new Set());
+  const [moveTargetId, setMoveTargetId] = useState("");
+  const [marqueeRect, setMarqueeRect] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  } | null>(null);
+
+  const facesGridRef = useRef<HTMLDivElement | null>(null);
+  const lastClickedIdxRef = useRef<number | null>(null);
+  const suppressClickRef = useRef(false);
+  const selectedFaceIdsRef = useRef<Set<string>>(selectedFaceIds);
+  selectedFaceIdsRef.current = selectedFaceIds;
 
   const loadPeople = useCallback(async () => {
     setLoading(true);
@@ -87,10 +109,28 @@ export function PeopleView({
     void loadPeople();
   }, [loadPeople, aiOverview?.faces_detected, aiOverview?.people_count]);
 
+  const otherPeopleOptions = useMemo(() => {
+    if (!selectedPerson) return [];
+    const others = people.filter((p) => p.id !== selectedPerson.id);
+    const named = others
+      .filter((p) => p.display_name || p.is_self)
+      .sort((a, b) => {
+        if (a.is_self !== b.is_self) return a.is_self ? -1 : 1;
+        return (a.display_name ?? "").localeCompare(b.display_name ?? "");
+      });
+    const unnamed = others
+      .filter((p) => !p.display_name && !p.is_self)
+      .sort((a, b) => b.photo_count - a.photo_count)
+      .slice(0, 40);
+    return [...named, ...unnamed];
+  }, [people, selectedPerson]);
+
   const openPersonDetail = async (person: Person) => {
     setSelectedPerson(person);
     setNameDraft(person.display_name ?? "");
     setSelectedFaceIds(new Set());
+    setMoveTargetId("");
+    lastClickedIdxRef.current = null;
     setMessage(null);
     try {
       setPersonFaces(await engineApi.listPersonFaces(person.id));
@@ -100,6 +140,157 @@ export function PeopleView({
         text: err instanceof Error ? err.message : String(err),
       });
     }
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && selectedFaceIdsRef.current.size > 0) {
+        setSelectedFaceIds(new Set());
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  const handleFaceClick = (faceId: string, idx: number, event: MouseEvent<HTMLButtonElement>) => {
+    if (suppressClickRef.current) {
+      suppressClickRef.current = false;
+      return;
+    }
+    if (event.shiftKey && lastClickedIdxRef.current !== null) {
+      const start = Math.min(lastClickedIdxRef.current, idx);
+      const end = Math.max(lastClickedIdxRef.current, idx);
+      setSelectedFaceIds((prev) => {
+        const next = new Set(prev);
+        for (let i = start; i <= end; i += 1) {
+          const target = personFaces[i];
+          if (target) next.add(target.id);
+        }
+        return next;
+      });
+      lastClickedIdxRef.current = idx;
+      return;
+    }
+    setSelectedFaceIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(faceId)) next.delete(faceId);
+      else next.add(faceId);
+      return next;
+    });
+    lastClickedIdxRef.current = idx;
+  };
+
+  const handleGridMouseDown = (event: MouseEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return;
+    const target = event.target as HTMLElement | null;
+    if (target?.closest("[data-no-drag='true']")) return;
+
+    const gridEl = facesGridRef.current;
+    if (!gridEl) return;
+
+    const scrollEl =
+      (gridEl.closest(".main-content") as HTMLElement | null) ?? document.documentElement;
+    const startRect = scrollEl.getBoundingClientRect();
+    const originContentX = event.clientX - startRect.left + scrollEl.scrollLeft;
+    const originContentY = event.clientY - startRect.top + scrollEl.scrollTop;
+    const startClientX = event.clientX;
+    const startClientY = event.clientY;
+
+    const startCard = target?.closest("[data-face-id]") as HTMLElement | null;
+    const startFaceId = startCard?.dataset.faceId ?? null;
+    const baseSelection = new Set(selectedFaceIdsRef.current);
+    const dragMode: "select" | "deselect" =
+      startFaceId && baseSelection.has(startFaceId) ? "deselect" : "select";
+
+    let curClientX = startClientX;
+    let curClientY = startClientY;
+    let dragging = false;
+    let rafId: number | null = null;
+
+    const updateSelectionFromMarquee = () => {
+      const containerRect = scrollEl.getBoundingClientRect();
+      const anchorX = originContentX + containerRect.left - scrollEl.scrollLeft;
+      const anchorY = originContentY + containerRect.top - scrollEl.scrollTop;
+
+      const left = Math.min(anchorX, curClientX);
+      const right = Math.max(anchorX, curClientX);
+      const top = Math.min(anchorY, curClientY);
+      const bottom = Math.max(anchorY, curClientY);
+
+      setMarqueeRect({
+        left,
+        top,
+        width: Math.max(1, right - left),
+        height: Math.max(1, bottom - top),
+      });
+
+      const next = new Set(baseSelection);
+      const cards = gridEl.querySelectorAll<HTMLElement>("[data-face-id]");
+      for (const card of cards) {
+        const fid = card.dataset.faceId;
+        if (!fid) continue;
+        const r = card.getBoundingClientRect();
+        const intersects = r.right >= left && r.left <= right && r.bottom >= top && r.top <= bottom;
+        if (intersects) {
+          if (dragMode === "select") next.add(fid);
+          else next.delete(fid);
+        }
+      }
+      setSelectedFaceIds(next);
+    };
+
+    const autoScrollStep = () => {
+      if (!dragging) return;
+      const containerRect = scrollEl.getBoundingClientRect();
+      const edgeZone = 72;
+      let deltaY = 0;
+      if (curClientY > containerRect.bottom - edgeZone) {
+        const ratio = Math.min(1, (curClientY - (containerRect.bottom - edgeZone)) / edgeZone);
+        deltaY = Math.ceil(6 + ratio * 16);
+      } else if (curClientY < containerRect.top + edgeZone) {
+        const ratio = Math.min(1, (containerRect.top + edgeZone - curClientY) / edgeZone);
+        deltaY = -Math.ceil(6 + ratio * 16);
+      }
+      if (deltaY !== 0) {
+        const before = scrollEl.scrollTop;
+        scrollEl.scrollTop += deltaY;
+        if (scrollEl.scrollTop !== before) {
+          updateSelectionFromMarquee();
+        }
+      }
+      rafId = window.requestAnimationFrame(autoScrollStep);
+    };
+
+    const onMouseMove = (moveEvent: globalThis.MouseEvent) => {
+      curClientX = moveEvent.clientX;
+      curClientY = moveEvent.clientY;
+      if (!dragging) {
+        if (Math.hypot(curClientX - startClientX, curClientY - startClientY) < 6) {
+          return;
+        }
+        dragging = true;
+        suppressClickRef.current = true;
+        rafId = window.requestAnimationFrame(autoScrollStep);
+      }
+      updateSelectionFromMarquee();
+    };
+
+    const onMouseUp = () => {
+      window.removeEventListener("mousemove", onMouseMove);
+      window.removeEventListener("mouseup", onMouseUp);
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+      }
+      setMarqueeRect(null);
+      if (dragging) {
+        window.setTimeout(() => {
+          suppressClickRef.current = false;
+        }, 0);
+      }
+    };
+
+    window.addEventListener("mousemove", onMouseMove);
+    window.addEventListener("mouseup", onMouseUp);
   };
 
   const handleRenameSubmit = async (e: FormEvent) => {
@@ -190,7 +381,31 @@ export function PeopleView({
       onLibraryChanged();
       setMessage({
         kind: "success",
-        text: "Split selected face(s) into a separate person with permanent CANNOT_LINK lock.",
+        text: "Split selected face(s) into a new person with permanent CANNOT_LINK lock.",
+      });
+    } catch (err) {
+      setMessage({ kind: "error", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleMoveSelectedFaces = async () => {
+    if (!selectedPerson || !moveTargetId || selectedFaceIds.size === 0) return;
+    const count = selectedFaceIds.size;
+    const targetPerson = people.find((p) => p.id === moveTargetId);
+    const targetLabel = targetPerson?.display_name ?? "selected person";
+    setBusy(true);
+    setMessage(null);
+    try {
+      await engineApi.detachFaces(selectedPerson.id, Array.from(selectedFaceIds), moveTargetId);
+      setSelectedFaceIds(new Set());
+      setPersonFaces(await engineApi.listPersonFaces(selectedPerson.id));
+      await loadPeople();
+      onLibraryChanged();
+      setMessage({
+        kind: "success",
+        text: `Moved ${count} face(s) into "${targetLabel}" with permanent CANNOT_LINK & MUST_LINK locks.`,
       });
     } catch (err) {
       setMessage({ kind: "error", text: err instanceof Error ? err.message : String(err) });
@@ -241,12 +456,12 @@ export function PeopleView({
     setBusy(true);
     setMessage(null);
     try {
-      const res = await engineApi.reclusterPeople();
+      const res = await engineApi.reclusterPeople(true, 0.58);
       await loadPeople();
       onLibraryChanged();
       setMessage({
         kind: "success",
-        text: `Re-clustered ${res.faces_considered} faces into ${res.total_people} people (all user merges & splits preserved).`,
+        text: `Sibling-safe re-cluster finished: ${res.faces_considered} faces grouped into ${res.total_people} people (all names, "Me", merges & splits preserved).`,
       });
     } catch (err) {
       setMessage({ kind: "error", text: err instanceof Error ? err.message : String(err) });
@@ -377,60 +592,130 @@ export function PeopleView({
         )}
 
         <section className="card">
-          <div className="person-faces-header">
+          <div className="person-faces-header person-faces-header-sticky">
             <div>
               <h2 className="card-title">Review Grouped Faces</h2>
               <p className="card-subtitle">
-                Click any wrong face to select it, then split it out with a permanent{" "}
-                <code>CANNOT_LINK</code> lock so AI never merges it back.
+                <strong>Click &amp; drag</strong> a box across faces (or{" "}
+                <strong>Shift+Click</strong>) to select fast, then split with a permanent{" "}
+                <code>CANNOT_LINK</code> lock.
               </p>
             </div>
-            {selectedFaceIds.size > 0 && (
-              <div style={{ display: "flex", gap: 8 }}>
-                <button
-                  type="button"
-                  className="btn btn-sm btn-primary"
-                  disabled={busy}
-                  onClick={() => void handleSplitSelectedFaces()}
-                >
-                  <Scissors size={14} aria-hidden="true" />
-                  Not This Person ({selectedFaceIds.size})
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-sm btn-danger-ghost"
-                  disabled={busy}
-                  onClick={() => void handleIgnoreSelectedFaces()}
-                >
-                  <UserMinus size={14} aria-hidden="true" />
-                  Ignore False Face
-                </button>
-              </div>
-            )}
+            <div className="person-faces-actions">
+              {selectedFaceIds.size > 0 ? (
+                <>
+                  {otherPeopleOptions.length > 0 && (
+                    <div className="move-person-group">
+                      <select
+                        className="select move-person-select"
+                        value={moveTargetId}
+                        onChange={(e) => setMoveTargetId(e.target.value)}
+                        aria-label="Move selected faces to existing person"
+                        disabled={busy}
+                      >
+                        <option value="">Move to existing person…</option>
+                        {otherPeopleOptions.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.display_name
+                              ? `${p.display_name}${p.is_self ? " (Me)" : ""} (${p.photo_count})`
+                              : `Unnamed (${p.photo_count} photos)`}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-primary"
+                        disabled={busy || !moveTargetId}
+                        onClick={() => void handleMoveSelectedFaces()}
+                        title="Move selected faces straight into the chosen person with permanent locks"
+                      >
+                        <ArrowRight size={14} aria-hidden="true" />
+                        Move ({selectedFaceIds.size})
+                      </button>
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={busy}
+                    onClick={() => void handleSplitSelectedFaces()}
+                    title="Split selected faces into a brand-new separate person"
+                  >
+                    <Scissors size={14} aria-hidden="true" />
+                    Split as New ({selectedFaceIds.size})
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-danger-ghost"
+                    disabled={busy}
+                    onClick={() => void handleIgnoreSelectedFaces()}
+                  >
+                    <UserMinus size={14} aria-hidden="true" />
+                    Ignore False Face
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={busy}
+                    onClick={() => {
+                      const next = new Set<string>();
+                      for (const f of personFaces) {
+                        if (!selectedFaceIds.has(f.id)) next.add(f.id);
+                      }
+                      setSelectedFaceIds(next);
+                    }}
+                    title="Swap selected and unselected faces"
+                  >
+                    Invert
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={busy}
+                    onClick={() => setSelectedFaceIds(new Set())}
+                  >
+                    Clear
+                  </button>
+                </>
+              ) : (
+                personFaces.length > 1 && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={busy}
+                    onClick={() => setSelectedFaceIds(new Set(personFaces.map((f) => f.id)))}
+                  >
+                    Select All ({personFaces.length})
+                  </button>
+                )
+              )}
+            </div>
           </div>
 
-          <div className="faces-review-grid">
-            {personFaces.map((face) => {
+          <div
+            ref={facesGridRef}
+            className={`faces-review-grid ${marqueeRect ? "is-dragging" : ""}`}
+            onMouseDown={handleGridMouseDown}
+          >
+            {personFaces.map((face, idx) => {
               const isSelected = selectedFaceIds.has(face.id);
               const isCover = selectedPerson.cover_face_id === face.id;
               return (
                 <div
                   key={face.id}
+                  data-face-id={face.id}
                   className={`face-review-card ${isSelected ? "selected" : ""}`}
                 >
                   <button
                     type="button"
                     className="face-review-crop-btn"
-                    onClick={() => {
-                      setSelectedFaceIds((prev) => {
-                        const next = new Set(prev);
-                        if (next.has(face.id)) next.delete(face.id);
-                        else next.add(face.id);
-                        return next;
-                      });
-                    }}
+                    onClick={(e) => handleFaceClick(face.id, idx, e)}
                   >
-                    <img src={faceCropUrl(face.id)} alt={face.file_name ?? "Detected face"} />
+                    <img
+                      src={faceCropUrl(face.id)}
+                      alt={face.file_name ?? "Detected face"}
+                      draggable={false}
+                    />
                     <span className={`tile-select-check ${isSelected ? "checked" : ""}`}>
                       {isSelected && <Check size={12} strokeWidth={3} />}
                     </span>
@@ -446,6 +731,7 @@ export function PeopleView({
                     </span>
                     <button
                       type="button"
+                      data-no-drag="true"
                       className={`btn btn-sm ${isCover ? "btn-primary" : ""}`}
                       title="Set as person cover avatar"
                       disabled={busy || isCover}
@@ -458,6 +744,19 @@ export function PeopleView({
               );
             })}
           </div>
+
+          {marqueeRect && (
+            <div
+              className="drag-marquee-box"
+              style={{
+                left: marqueeRect.left,
+                top: marqueeRect.top,
+                width: marqueeRect.width,
+                height: marqueeRect.height,
+              }}
+              aria-hidden="true"
+            />
+          )}
         </section>
       </div>
     );
@@ -519,9 +818,10 @@ export function PeopleView({
                 className="btn btn-sm"
                 disabled={Boolean(isFaceJobActive) || busy || aiOverview.faces_detected === 0}
                 onClick={() => void handleRecluster()}
+                title="Re-cluster unconfirmed faces using stricter sibling-safe thresholds while preserving all names, 'Me', merges, and splits"
               >
                 <RefreshCw size={14} aria-hidden="true" />
-                Re-Cluster
+                Re-Cluster (Sibling-Safe)
               </button>
             </div>
           </div>

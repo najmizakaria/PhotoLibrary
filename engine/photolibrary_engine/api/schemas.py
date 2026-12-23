@@ -131,6 +131,8 @@ class MediaItemResponse(BaseModel):
     thumbhash: str | None
     has_thumb_sm: bool
     has_thumb_md: bool
+    has_video_sprite: bool = False
+    video_sprite_frames: int | None = None
     is_favorite: bool
     is_hidden: bool = False
     availability: Literal["available", "offline", "missing", "trashed"]
@@ -359,6 +361,9 @@ class AiJobStatsResponse(BaseModel):
     ocr_text_found: int = 0
     faces_photos_processed: int = 0
     faces_detected: int = 0
+    videos_processed: int = 0
+    video_sprites_generated: int = 0
+    video_keyframes_indexed: int = 0
     errors_count: int = 0
     recent_errors: list[str] = Field(default_factory=list)
 
@@ -374,7 +379,7 @@ class AiJobStatusResponse(BaseModel):
         "completed",
         "failed",
     ]
-    mode: Literal["embeddings", "ocr", "faces", "all"] | None = None
+    mode: Literal["embeddings", "ocr", "faces", "videos", "all"] | None = None
     started_at: str | None = None
     finished_at: str | None = None
     last_error: str | None = None
@@ -398,12 +403,16 @@ class AiOverviewResponse(BaseModel):
     faces_photos: int
     faces_detected: int
     people_count: int
+    total_videos: int = 0
+    indexed_videos: int = 0
+    video_sprites_count: int = 0
+    video_keyframes_count: int = 0
     indexed_vectors: int
     job: AiJobStatusResponse
 
 
 class AiIndexStartRequest(BaseModel):
-    mode: Literal["embeddings", "ocr", "faces", "all"] = "embeddings"
+    mode: Literal["embeddings", "ocr", "faces", "videos", "all"] = "embeddings"
 
 
 class ParsedChipResponse(BaseModel):
@@ -424,6 +433,7 @@ class HybridSearchHitResponse(BaseModel):
     vector_similarity: float | None = None
     fts_matched: bool = False
     match_reasons: list[str] = Field(default_factory=list)
+    matched_timestamp_ms: int | None = None
 
 
 class HybridSearchResponse(BaseModel):
@@ -479,6 +489,11 @@ class IgnoreFacesResponse(BaseModel):
     ignored_count: int
 
 
+class ReclusterRequest(BaseModel):
+    rebuild_auto: bool = False
+    sim_threshold: float = Field(default=0.58, ge=0.40, le=0.85)
+
+
 class ReclusterResponse(BaseModel):
     faces_considered: int
     assigned_to_existing: int
@@ -494,3 +509,45 @@ class PurgeBiometricsResponse(BaseModel):
     faces_deleted: int
     people_deleted: int
     crops_deleted: int
+
+
+# --- Milestone 5: Memories & Auto-Collections ---
+
+
+MemoryTypeLiteral = Literal["on_this_day", "yearly", "trip", "event", "person"]
+
+
+class MemoryResponse(BaseModel):
+    id: str
+    memory_type: MemoryTypeLiteral
+    title: str
+    subtitle: str | None = None
+    start_date: str | None = None
+    end_date: str | None = None
+    cover_media_id: str | None = None
+    is_user_edited: bool = False
+    is_dismissed: bool = False
+    item_count: int = 0
+    created_at: str
+    updated_at: str
+
+
+class MemoryDetailResponse(BaseModel):
+    memory: MemoryResponse
+    items: list[MediaItemResponse]
+
+
+class MemoryPatchRequest(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=160)
+    subtitle: str | None = Field(default=None, max_length=240)
+    start_date: str | None = None
+    end_date: str | None = None
+    cover_media_id: str | None = None
+    is_dismissed: bool | None = None
+
+
+class MemoryGenerateResponse(BaseModel):
+    created: int
+    updated: int
+    skipped_dismissed: int
+    total_active: int

@@ -80,16 +80,22 @@ def cluster_faces(
     db: DatabaseManager,
     biometric_store: BiometricStore,
     *,
-    sim_threshold: float = 0.50,
-    min_quality: float = 10.0,
+    sim_threshold: float = 0.58,
+    min_quality: float = 25.0,
+    min_confidence: float = 0.72,
+    sibling_margin: float = 0.04,
+    rebuild_auto: bool = False,
 ) -> ClusteringSummary:
-    """Cluster detected faces conservatively while strictly honoring user locks & splits.
+    """Cluster detected faces conservatively with sibling-safe guards and permanent user locks.
 
     Guarantees:
     - `user_confirmed` faces stay locked to their assigned person.
     - `user_ignored` faces are never re-clustered into active people.
     - `cannot_link` pairs in `face_constraints` are NEVER placed in the same person.
     - `must_link` pairs are kept together unless contradicted by a locked person split.
+    - Low-confidence / blurry faces cannot act as bridge faces merging lookalike siblings.
+    - When `rebuild_auto=True`, unconfirmed auto-assigned faces are freshly re-clustered under
+      strict sibling-safe rules while preserving all named/self identities and user locks.
     """
     all_vecs = biometric_store.get_all()
     if not all_vecs:
@@ -152,14 +158,29 @@ def cluster_faces(
     if not face_by_id:
         return ClusteringSummary(0, 0, 0, len(people_rows))
 
-    # 1. Fixed anchor sets per existing person (all user_confirmed faces + protected people faces)
+    # 1. Fixed anchor sets per existing person
     person_members: dict[str, set[str]] = {}
     unassigned_ids: list[str] = []
+    cover_by_person: dict[str, str] = {
+        str(p["id"]): str(p["cover_face_id"])
+        for p in people_rows
+        if p["cover_face_id"]
+    }
 
     for fid, row in face_by_id.items():
         pid = str(row["person_id"]) if row["person_id"] else None
         src = str(row["assignment_source"])
-        if pid and (src == "user_confirmed" or pid in protected_people):
+        if pid and src == "user_confirmed":
+            person_members.setdefault(pid, set()).add(fid)
+        elif pid and rebuild_auto:
+            # In sibling-safe rebuild mode, always keep a protected (named/self) person's
+            # cover face anchored so the identity stays locked to the face the user named;
+            # release all other auto faces for strict sibling-safe re-clustering.
+            if pid in protected_people and cover_by_person.get(pid) == fid:
+                person_members.setdefault(pid, set()).add(fid)
+            else:
+                unassigned_ids.append(fid)
+        elif pid and pid in protected_people:
             person_members.setdefault(pid, set()).add(fid)
         elif pid:
             # Keep existing auto-cluster member as anchor if it doesn't violate cannot_link
@@ -178,6 +199,46 @@ def cluster_faces(
                 return True
         return False
 
+    # Pull any unassigned face directly into an anchored person if bound by a permanent MUST_LINK
+    assignments: dict[str, str] = {}
+    if must_link_pairs and unassigned_ids:
+        face_to_anchored_pid: dict[str, str] = {
+            fid: pid for pid, members in person_members.items() for fid in members
+        }
+        must_link_adj: dict[str, set[str]] = {}
+        for fa, fb in must_link_pairs:
+            must_link_adj.setdefault(fa, set()).add(fb)
+            must_link_adj.setdefault(fb, set()).add(fa)
+
+        remaining_unassigned: list[str] = []
+        changed = True
+        current_pool = list(unassigned_ids)
+        while changed:
+            changed = False
+            remaining_unassigned = []
+            for fid in current_pool:
+                linked_pid: str | None = None
+                for neighbor in must_link_adj.get(fid, ()):
+                    cand_pid = face_to_anchored_pid.get(neighbor)
+                    if cand_pid and not _has_cannot_link({fid}, person_members[cand_pid]):
+                        linked_pid = cand_pid
+                        break
+                if linked_pid is not None:
+                    person_members[linked_pid].add(fid)
+                    face_to_anchored_pid[fid] = linked_pid
+                    assignments[fid] = linked_pid
+                    changed = True
+                else:
+                    remaining_unassigned.append(fid)
+            current_pool = remaining_unassigned
+        unassigned_ids = current_pool
+
+    def _is_clear_face(fid: str) -> bool:
+        row = face_by_id[fid]
+        quality = float(row.get("quality_score") or 0.0)
+        conf = float(row.get("det_confidence") or 0.0)
+        return quality >= min_quality and conf >= min_confidence
+
     # Compute centroids for existing anchored people
     person_centroids: dict[str, np.ndarray] = {}
     for pid, members in person_members.items():
@@ -185,35 +246,52 @@ def cluster_faces(
             mat = np.stack([vec_by_face[m] for m in members], axis=0)
             person_centroids[pid] = _normalize(mat.mean(axis=0))
 
-    # 2. Match unassigned faces to existing people (respecting CANNOT_LINK & quality gate)
+    # 2. Match unassigned faces to existing people (CANNOT_LINK, clarity & sibling margin)
     assigned_existing = 0
     still_unassigned: list[str] = []
-    assignments: dict[str, str] = {}
+
+    # Sort clearest, highest-confidence faces first so centroids stay sharp & drift-free
+    unassigned_ids.sort(
+        key=lambda fid: (
+            float(face_by_id[fid].get("det_confidence") or 0.0),
+            float(face_by_id[fid].get("quality_score") or 0.0),
+        ),
+        reverse=True,
+    )
 
     for fid in unassigned_ids:
-        quality = float(face_by_id[fid].get("quality_score") or 0.0)
-        if quality < min_quality:
-            # Too blurry to safely auto-assign; leave as singleton cluster for user inspection
-            still_unassigned.append(fid)
-            continue
+        clear_face = _is_clear_face(fid)
+        required_sim = sim_threshold if clear_face else min(0.75, sim_threshold + 0.06)
 
         fvec = vec_by_face[fid]
         best_pid: str | None = None
         best_sim = -1.0
+        second_sim = -1.0
         for pid, centroid in person_centroids.items():
             if _has_cannot_link({fid}, person_members[pid]):
                 continue
             sim = float(np.dot(fvec, centroid))
             if sim > best_sim:
+                second_sim = best_sim
                 best_sim = sim
                 best_pid = pid
+            elif sim > second_sim:
+                second_sim = sim
 
-        if best_pid is not None and best_sim >= sim_threshold:
+        # Sibling ambiguity guard: if two people match closely, avoid contaminating either cluster
+        ambiguous_sibling = (
+            second_sim >= sim_threshold
+            and (best_sim - second_sim) < sibling_margin
+            and best_sim < 0.66
+        )
+
+        if best_pid is not None and best_sim >= required_sim and not ambiguous_sibling:
             person_members[best_pid].add(fid)
             assignments[fid] = best_pid
             assigned_existing += 1
-            mat = np.stack([vec_by_face[m] for m in person_members[best_pid]], axis=0)
-            person_centroids[best_pid] = _normalize(mat.mean(axis=0))
+            if clear_face:
+                mat = np.stack([vec_by_face[m] for m in person_members[best_pid]], axis=0)
+                person_centroids[best_pid] = _normalize(mat.mean(axis=0))
         else:
             still_unassigned.append(fid)
 
@@ -256,13 +334,14 @@ def cluster_faces(
         pair_sims = sim_matrix[rows_i, cols_j]
         order = np.argsort(pair_sims)[::-1]
 
-        coherence_floor = max(0.35, sim_threshold - 0.04)
+        coherence_floor = max(0.50, sim_threshold - 0.03)
         for idx in order:
             i = int(rows_i[idx])
             j = int(cols_j[idx])
-            qi = float(face_by_id[still_unassigned[i]].get("quality_score") or 0.0)
-            qj = float(face_by_id[still_unassigned[j]].get("quality_score") or 0.0)
-            if qi < min_quality or qj < min_quality:
+            fid_i = still_unassigned[i]
+            fid_j = still_unassigned[j]
+            # Prevent blurry, side-angle, or occluded faces from bridging two siblings together
+            if not (_is_clear_face(fid_i) and _is_clear_face(fid_j)):
                 continue
 
             ra, rb = _find(i), _find(j)
@@ -270,7 +349,7 @@ def cluster_faces(
                 continue
             if _has_cannot_link(clusters[ra], clusters[rb]):
                 continue
-            # Centroid coherence check prevents single-link chaining drift
+            # Strict centroid coherence prevents single-link chaining drift between siblings
             if float(np.dot(centroids[ra], centroids[rb])) < coherence_floor:
                 continue
             _merge(ra, rb)

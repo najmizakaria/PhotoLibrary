@@ -20,6 +20,7 @@ from ..ai.hybrid_search import HybridSearchEngine
 from ..ai.ocr import LocalOcrEngine
 from ..ai.siglip2 import SIGLIP2_EMBED_DIM, Siglip2Embedder
 from ..ai.vector_store import VectorStore
+from ..ai.video_vector_store import VideoKeyframeVectorStore
 from ..auth import SESSION_COOKIE_NAME, verify_bearer_token
 from ..config import EngineRuntimeConfig, SettingsStore
 from ..db import CatalogRepository, DatabaseManager, run_migrations
@@ -66,6 +67,11 @@ def create_app(
             index_path=config.vectors_dir / "image_embeddings.usearch",
             ndim=SIGLIP2_EMBED_DIM,
         )
+        video_vector_store = VideoKeyframeVectorStore(
+            db=db_manager,
+            index_path=config.vectors_dir / "video_keyframe_embeddings.usearch",
+            ndim=SIGLIP2_EMBED_DIM,
+        )
         biometric_store = BiometricStore(config.biometrics_dir)
         siglip_embedder = Siglip2Embedder(
             config.models_dir,
@@ -79,14 +85,17 @@ def create_app(
         hybrid_search = HybridSearchEngine(
             db=db_manager,
             vector_store=vector_store,
+            video_vector_store=video_vector_store,
             embedder=siglip_embedder,
         )
         ai_manager = AiJobManager(
             db=db_manager,
             repository=repository,
             thumbnails_dir=config.thumbnails_dir,
+            video_previews_dir=config.video_previews_dir,
             face_crops_dir=config.face_crops_dir,
             vector_store=vector_store,
+            video_vector_store=video_vector_store,
             biometric_store=biometric_store,
             embedder=siglip_embedder,
             ocr_engine=ocr_engine,
@@ -101,6 +110,7 @@ def create_app(
         app.state.repository = repository
         app.state.sync_manager = sync_manager
         app.state.vector_store = vector_store
+        app.state.video_vector_store = video_vector_store
         app.state.biometric_store = biometric_store
         app.state.siglip_embedder = siglip_embedder
         app.state.ocr_engine = ocr_engine

@@ -81,6 +81,8 @@ class MediaGridItem:
     is_hidden: bool
     availability: str
     live_photo_group_id: str | None
+    has_video_sprite: bool = False
+    video_sprite_frames: int | None = None
 
 
 @dataclass(frozen=True)
@@ -152,6 +154,31 @@ class MediaFileRef:
     availability: str
     thumb_sm_relpath: str | None
     thumb_md_relpath: str | None
+    duration_ms: int | None = None
+    video_sprite_relpath: str | None = None
+    video_sprite_frames: int | None = None
+
+
+@dataclass(frozen=True)
+class MemoryRecord:
+    id: str
+    memory_type: str
+    title: str
+    subtitle: str | None
+    start_date: str | None
+    end_date: str | None
+    cover_media_id: str | None
+    is_user_edited: bool
+    is_dismissed: bool
+    item_count: int
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class MemoryDetailRecord:
+    memory: MemoryRecord
+    items: list[MediaGridItem]
 
 
 @dataclass(frozen=True)
@@ -209,6 +236,7 @@ class DuplicateGroupRecord:
 
 
 def _row_to_grid_item(row: sqlite3.Row) -> MediaGridItem:
+    keys = set(row.keys())
     return MediaGridItem(
         id=str(row["id"]),
         source_id=str(row["source_id"]),
@@ -235,6 +263,12 @@ def _row_to_grid_item(row: sqlite3.Row) -> MediaGridItem:
         availability=str(row["availability"]),
         live_photo_group_id=(
             str(row["live_photo_group_id"]) if row["live_photo_group_id"] else None
+        ),
+        has_video_sprite=bool(row["has_video_sprite"]) if "has_video_sprite" in keys else False,
+        video_sprite_frames=(
+            int(row["video_sprite_frames"])
+            if "video_sprite_frames" in keys and row["video_sprite_frames"] is not None
+            else None
         ),
     )
 
@@ -511,6 +545,8 @@ class CatalogRepository:
                        m.geo_country, m.geo_state, m.geo_city, m.thumbhash,
                        (m.thumb_sm_relpath IS NOT NULL) AS has_thumb_sm,
                        (m.thumb_md_relpath IS NOT NULL) AS has_thumb_md,
+                       (m.video_sprite_relpath IS NOT NULL) AS has_video_sprite,
+                       m.video_sprite_frames,
                        m.is_favorite, m.is_hidden, m.availability, m.live_photo_group_id
                 FROM media_items m
                 JOIN sources s ON s.id = m.source_id
@@ -1477,10 +1513,12 @@ class CatalogRepository:
         face_ids: list[str],
         target_person_id: str | None = None,
     ) -> PersonRecord:
-        """Split faces out of `person_id` and write permanent CANNOT_LINK locks."""
+        """Split faces out of `person_id` (or move straight into `target_person_id`)."""
         unique_faces = list(dict.fromkeys(face_ids))
         if not unique_faces:
             raise ValueError("At least one face_id must be specified.")
+        if target_person_id is not None and target_person_id == person_id:
+            raise ValueError("Target person must be different from the current person.")
 
         now = _utc_now_iso()
         with self._db.transaction() as conn:
@@ -1520,6 +1558,7 @@ class CatalogRepository:
             ]
 
             dest_pid = target_person_id
+            target_existing_faces: list[str] = []
             if dest_pid is None:
                 dest_pid = str(uuid.uuid4())
                 conn.execute(
@@ -1532,10 +1571,29 @@ class CatalogRepository:
                     """,
                     (dest_pid, unique_faces[0], now, now),
                 )
-            elif (
-                conn.execute("SELECT 1 FROM people WHERE id = ?;", (dest_pid,)).fetchone() is None
-            ):
-                raise KeyError(f"Target person '{dest_pid}' not found.")
+            else:
+                target_row = conn.execute(
+                    "SELECT cover_face_id FROM people WHERE id = ?;", (dest_pid,)
+                ).fetchone()
+                if target_row is None:
+                    raise KeyError(f"Target person '{dest_pid}' not found.")
+                target_existing_faces = [
+                    str(r["id"])
+                    for r in conn.execute(
+                        """
+                        SELECT id FROM face_detections
+                        WHERE person_id = ? AND assignment_source != 'user_ignored'
+                        ORDER BY det_confidence DESC
+                        LIMIT 15;
+                        """,
+                        (dest_pid,),
+                    ).fetchall()
+                ]
+                if not target_row["cover_face_id"]:
+                    conn.execute(
+                        "UPDATE people SET cover_face_id = ?, updated_at = ? WHERE id = ?;",
+                        (unique_faces[0], now, dest_pid),
+                    )
 
             conn.execute(
                 f"""
@@ -1546,6 +1604,32 @@ class CatalogRepository:
                 """,
                 [dest_pid, dest_pid, now, *unique_faces],
             )
+
+            # If moved directly into an existing person, add MUST_LINK locks and clear stale locks
+            if target_existing_faces:
+                dest_anchor = target_existing_faces[0]
+                for moved_fid in unique_faces:
+                    for existing_fid in target_existing_faces:
+                        if moved_fid == existing_fid:
+                            continue
+                        a, b = sorted((moved_fid, existing_fid))
+                        conn.execute(
+                            "DELETE FROM face_constraints "
+                            "WHERE face_id_a = ? AND face_id_b = ? "
+                            "AND constraint_type = 'cannot_link';",
+                            (a, b),
+                        )
+                    if moved_fid != dest_anchor:
+                        a, b = sorted((moved_fid, dest_anchor))
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO face_constraints (
+                                id, face_id_a, face_id_b, constraint_type, created_at
+                            )
+                            VALUES (?, ?, ?, 'must_link', ?);
+                            """,
+                            (str(uuid.uuid4()), a, b, now),
+                        )
 
             # Permanent CANNOT_LINK locks between detached faces and remaining faces of old person
             for detached_fid in unique_faces:
@@ -1688,6 +1772,223 @@ class CatalogRepository:
             "crops_deleted": crops_deleted,
         }
 
+    # --- Memories & Auto-Collections (Milestone 5) ---
+
+    def list_memories(
+        self,
+        *,
+        include_dismissed: bool = False,
+        memory_type: str | None = None,
+    ) -> list[MemoryRecord]:
+        where = ["1 = 1"]
+        params: list[object] = []
+        if not include_dismissed:
+            where.append("mem.is_dismissed = 0")
+        if memory_type in ("on_this_day", "yearly", "trip", "event", "person"):
+            where.append("mem.memory_type = ?")
+            params.append(memory_type)
+
+        with self._db.connection() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT mem.id, mem.memory_type, mem.title, mem.subtitle,
+                       mem.start_date, mem.end_date, mem.cover_media_id,
+                       mem.is_user_edited, mem.is_dismissed,
+                       mem.created_at, mem.updated_at,
+                       COUNT(m.id) AS item_count
+                FROM memories mem
+                LEFT JOIN memory_items mi
+                    ON mi.memory_id = mem.id AND mi.is_removed = 0
+                LEFT JOIN media_items m
+                    ON m.id = mi.media_id
+                   AND m.availability IN ('available', 'offline')
+                   AND m.is_hidden = 0
+                WHERE {' AND '.join(where)}
+                GROUP BY mem.id
+                HAVING COUNT(m.id) > 0
+                ORDER BY
+                    CASE mem.memory_type
+                        WHEN 'on_this_day' THEN 0
+                        WHEN 'trip' THEN 1
+                        WHEN 'person' THEN 2
+                        WHEN 'event' THEN 3
+                        ELSE 4
+                    END ASC,
+                    mem.end_date DESC,
+                    mem.updated_at DESC;
+                """,
+                params,
+            ).fetchall()
+
+        return [
+            MemoryRecord(
+                id=str(r["id"]),
+                memory_type=str(r["memory_type"]),
+                title=str(r["title"]),
+                subtitle=str(r["subtitle"]) if r["subtitle"] else None,
+                start_date=str(r["start_date"]) if r["start_date"] else None,
+                end_date=str(r["end_date"]) if r["end_date"] else None,
+                cover_media_id=str(r["cover_media_id"]) if r["cover_media_id"] else None,
+                is_user_edited=bool(r["is_user_edited"]),
+                is_dismissed=bool(r["is_dismissed"]),
+                item_count=int(r["item_count"]),
+                created_at=str(r["created_at"]),
+                updated_at=str(r["updated_at"]),
+            )
+            for r in rows
+        ]
+
+    def get_memory_detail(self, memory_id: str) -> MemoryDetailRecord | None:
+        all_mems = self.list_memories(include_dismissed=True)
+        memory = next((m for m in all_mems if m.id == memory_id), None)
+        if memory is None:
+            return None
+
+        with self._db.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT m.id, m.source_id, s.name AS source_name, s.status AS source_status,
+                       m.relative_path, m.file_name, m.extension, m.media_type,
+                       m.size_bytes, m.width, m.height, m.duration_ms,
+                       m.captured_at_utc, m.date_source,
+                       m.geo_country, m.geo_state, m.geo_city, m.thumbhash,
+                       (m.thumb_sm_relpath IS NOT NULL) AS has_thumb_sm,
+                       (m.thumb_md_relpath IS NOT NULL) AS has_thumb_md,
+                       (m.video_sprite_relpath IS NOT NULL) AS has_video_sprite,
+                       m.video_sprite_frames,
+                       m.is_favorite, m.is_hidden, m.availability, m.live_photo_group_id
+                FROM memory_items mi
+                JOIN media_items m ON m.id = mi.media_id
+                JOIN sources s ON s.id = m.source_id
+                WHERE mi.memory_id = ?
+                  AND mi.is_removed = 0
+                  AND m.availability IN ('available', 'offline')
+                  AND m.is_hidden = 0
+                ORDER BY m.captured_at_utc ASC, mi.rank_score DESC;
+                """,
+                (memory_id,),
+            ).fetchall()
+
+        return MemoryDetailRecord(
+            memory=memory,
+            items=[_row_to_grid_item(r) for r in rows],
+        )
+
+    def update_memory(self, memory_id: str, updates: dict[str, Any]) -> MemoryRecord | None:
+        now = _utc_now_iso()
+        set_parts: list[str] = []
+        params: list[object] = []
+        content_edited = False
+
+        if "title" in updates and updates["title"]:
+            set_parts.append("title = ?")
+            params.append(str(updates["title"]).strip())
+            content_edited = True
+        if "subtitle" in updates:
+            raw_sub = updates["subtitle"]
+            set_parts.append("subtitle = ?")
+            params.append(str(raw_sub).strip() if raw_sub else None)
+            content_edited = True
+        if "start_date" in updates:
+            set_parts.append("start_date = ?")
+            params.append(updates["start_date"] or None)
+            content_edited = True
+        if "end_date" in updates:
+            set_parts.append("end_date = ?")
+            params.append(updates["end_date"] or None)
+            content_edited = True
+        if "cover_media_id" in updates:
+            set_parts.append("cover_media_id = ?")
+            params.append(updates["cover_media_id"] or None)
+            content_edited = True
+        if "is_dismissed" in updates:
+            set_parts.append("is_dismissed = ?")
+            params.append(1 if updates["is_dismissed"] else 0)
+
+        if not set_parts:
+            return next(
+                (m for m in self.list_memories(include_dismissed=True) if m.id == memory_id),
+                None,
+            )
+
+        if content_edited:
+            set_parts.append("is_user_edited = 1")
+        set_parts.append("updated_at = ?")
+        params.append(now)
+        params.append(memory_id)
+
+        with self._db.transaction() as conn:
+            cursor = conn.execute(
+                f"UPDATE memories SET {', '.join(set_parts)} WHERE id = ?;",
+                params,
+            )
+            if cursor.rowcount == 0:
+                return None
+
+        return next(
+            (m for m in self.list_memories(include_dismissed=True) if m.id == memory_id),
+            None,
+        )
+
+    def remove_item_from_memory(self, memory_id: str, media_id: str) -> bool:
+        """Non-destructively exclude one item from a Memory (originals stay untouched)."""
+        now = _utc_now_iso()
+        with self._db.transaction() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE memory_items
+                SET is_removed = 1
+                WHERE memory_id = ? AND media_id = ?;
+                """,
+                (memory_id, media_id),
+            )
+            if cursor.rowcount == 0:
+                return False
+
+            mem_row = conn.execute(
+                "SELECT cover_media_id FROM memories WHERE id = ?;", (memory_id,)
+            ).fetchone()
+            next_cover = None
+            if mem_row and str(mem_row["cover_media_id"] or "") == media_id:
+                best = conn.execute(
+                    """
+                    SELECT mi.media_id FROM memory_items mi
+                    JOIN media_items m ON m.id = mi.media_id
+                    WHERE mi.memory_id = ? AND mi.is_removed = 0
+                      AND m.availability IN ('available', 'offline')
+                    ORDER BY mi.rank_score DESC
+                    LIMIT 1;
+                    """,
+                    (memory_id,),
+                ).fetchone()
+                next_cover = str(best["media_id"]) if best else None
+                conn.execute(
+                    """
+                    UPDATE memories
+                    SET cover_media_id = ?, is_user_edited = 1, updated_at = ?
+                    WHERE id = ?;
+                    """,
+                    (next_cover, now, memory_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE memories SET is_user_edited = 1, updated_at = ? WHERE id = ?;",
+                    (now, memory_id),
+                )
+        return True
+
+    def update_video_sprite(self, media_id: str, relpath: str, frame_count: int) -> None:
+        now = _utc_now_iso()
+        with self._db.transaction() as conn:
+            conn.execute(
+                """
+                UPDATE media_items
+                SET video_sprite_relpath = ?, video_sprite_frames = ?, updated_at = ?
+                WHERE id = ?;
+                """,
+                (relpath, frame_count, now, media_id),
+            )
+
     # --- File Access & Audit ---
 
     def get_media_file_ref(self, media_id: str) -> MediaFileRef | None:
@@ -1697,7 +1998,8 @@ class CatalogRepository:
                 SELECT m.id, m.source_id, s.root_path AS source_root_path,
                        s.volume_guid AS source_volume_guid, m.relative_path,
                        m.file_name, m.media_type, m.availability,
-                       m.thumb_sm_relpath, m.thumb_md_relpath
+                       m.thumb_sm_relpath, m.thumb_md_relpath,
+                       m.duration_ms, m.video_sprite_relpath, m.video_sprite_frames
                 FROM media_items m
                 JOIN sources s ON s.id = m.source_id
                 WHERE m.id = ?;
@@ -1719,6 +2021,15 @@ class CatalogRepository:
             availability=str(row["availability"]),
             thumb_sm_relpath=str(row["thumb_sm_relpath"]) if row["thumb_sm_relpath"] else None,
             thumb_md_relpath=str(row["thumb_md_relpath"]) if row["thumb_md_relpath"] else None,
+            duration_ms=int(row["duration_ms"]) if row["duration_ms"] is not None else None,
+            video_sprite_relpath=(
+                str(row["video_sprite_relpath"]) if row["video_sprite_relpath"] else None
+            ),
+            video_sprite_frames=(
+                int(row["video_sprite_frames"])
+                if row["video_sprite_frames"] is not None
+                else None
+            ),
         )
 
     def update_thumbnail_paths(

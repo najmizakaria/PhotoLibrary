@@ -50,7 +50,7 @@ def _unit_vec(seed: int, dim: int = 512) -> np.ndarray:
     return v / np.linalg.norm(v)
 
 
-def _jitter_vec(base: np.ndarray, seed: int, noise: float = 0.04) -> np.ndarray:
+def _jitter_vec(base: np.ndarray, seed: int, noise: float = 0.025) -> np.ndarray:
     rng = np.random.default_rng(seed)
     v = base + rng.standard_normal(base.shape).astype(np.float32) * noise
     return (v / np.linalg.norm(v)).astype(np.float32)
@@ -488,6 +488,104 @@ def test_biometrics_disabled_and_purge_preserves_photos_and_albums(
         ).fetchone()
     assert audit_row is not None
     assert state_row["face_state"] == "pending"
+
+
+def test_sibling_safe_recluster_and_move_to_existing_person(
+    client: TestClient,
+    auth_headers: dict[str, str],
+    tmp_path: Path,
+) -> None:
+    """Siblings (~0.53 cosine) + low-confidence bridge face stay separated; Move-to-Person works."""
+    media_ids = _seed_synced_photos(
+        client,
+        auth_headers,
+        tmp_path,
+        [f"IMG_2025090{i}_100000.jpg" for i in range(1, 8)],
+    )
+
+    # Construct Sister 1 and Sister 5 vectors with exact ~0.53 cosine similarity
+    s1_base = _unit_vec(301)
+    orth = _unit_vec(302)
+    orth = orth - float(np.dot(orth, s1_base)) * s1_base
+    orth = orth / np.linalg.norm(orth)
+    s5_base = (0.53 * s1_base + float(np.sqrt(1.0 - 0.53**2)) * orth).astype(np.float32)
+    s5_base = s5_base / np.linalg.norm(s5_base)
+
+    # Low-confidence covered/side-angle bridge face sitting halfway between Sister 1 and Sister 5
+    bridge_vec = (s1_base + s5_base) / np.linalg.norm(s1_base + s5_base)
+
+    f_s1_a = _insert_face(client, media_id=media_ids[0], embedding=_jitter_vec(s1_base, 1, 0.015))
+    f_s1_b = _insert_face(client, media_id=media_ids[1], embedding=_jitter_vec(s1_base, 2, 0.015))
+    f_s1_c = _insert_face(client, media_id=media_ids[2], embedding=_jitter_vec(s1_base, 3, 0.015))
+    f_s5_a = _insert_face(client, media_id=media_ids[3], embedding=_jitter_vec(s5_base, 4, 0.015))
+    f_s5_b = _insert_face(client, media_id=media_ids[4], embedding=_jitter_vec(s5_base, 5, 0.015))
+    f_s5_c = _insert_face(client, media_id=media_ids[5], embedding=_jitter_vec(s5_base, 6, 0.015))
+    _insert_face(
+        client,
+        media_id=media_ids[6],
+        embedding=bridge_vec,
+        det_confidence=0.62,
+        quality_score=20.0,
+    )
+
+    # Sibling-safe re-cluster MUST keep Sister 1 (3 faces) and Sister 5 (3 faces) separated
+    rec = client.post(
+        "/api/v1/people/recluster",
+        headers=auth_headers,
+        json={"rebuild_auto": True, "sim_threshold": 0.58},
+    )
+    assert rec.status_code == 200
+    people = client.get("/api/v1/people", headers=auth_headers).json()
+    three_face_groups = [p for p in people if p["face_count"] == 3]
+    assert len(three_face_groups) == 2
+
+    # Identify which group is Sister 1 vs Sister 5 and name both
+    g0_faces = {
+        f["id"]
+        for f in client.get(
+            f"/api/v1/people/{three_face_groups[0]['id']}/faces", headers=auth_headers
+        ).json()
+    }
+    if f_s1_a in g0_faces:
+        s1_id, s5_id = three_face_groups[0]["id"], three_face_groups[1]["id"]
+    else:
+        s1_id, s5_id = three_face_groups[1]["id"], three_face_groups[0]["id"]
+
+    assert client.patch(
+        f"/api/v1/people/{s1_id}", headers=auth_headers, json={"display_name": "Sister 1"}
+    ).status_code == 200
+    assert client.patch(
+        f"/api/v1/people/{s5_id}", headers=auth_headers, json={"display_name": "Sister 5"}
+    ).status_code == 200
+
+    # Move f_s1_c straight into existing Sister 5 in 1 click (detach with target_person_id)
+    move = client.post(
+        f"/api/v1/people/{s1_id}/detach-faces",
+        headers=auth_headers,
+        json={"face_ids": [f_s1_c], "target_person_id": s5_id},
+    )
+    assert move.status_code == 200
+    assert move.json()["id"] == s5_id
+    assert move.json()["face_count"] == 4
+
+    # Re-cluster again (rebuild_auto=True): moved face MUST remain permanently in Sister 5!
+    rec2 = client.post(
+        "/api/v1/people/recluster",
+        headers=auth_headers,
+        json={"rebuild_auto": True, "sim_threshold": 0.58},
+    )
+    assert rec2.status_code == 200
+    s5_faces_after = {
+        f["id"]
+        for f in client.get(f"/api/v1/people/{s5_id}/faces", headers=auth_headers).json()
+    }
+    assert {f_s5_a, f_s5_b, f_s5_c, f_s1_c}.issubset(s5_faces_after)
+    s1_faces_after = {
+        f["id"]
+        for f in client.get(f"/api/v1/people/{s1_id}/faces", headers=auth_headers).json()
+    }
+    assert f_s1_c not in s1_faces_after
+    assert {f_s1_a, f_s1_b}.issubset(s1_faces_after)
 
 
 def test_real_insightface_onnx_sessions_if_present(tmp_path: Path) -> None:

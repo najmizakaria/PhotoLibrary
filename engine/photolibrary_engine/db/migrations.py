@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Callable
 
-CURRENT_SCHEMA_VERSION = 2
+CURRENT_SCHEMA_VERSION = 3
 
 MIGRATION_V1_SQL = """
 -- 1. Registered media sources (managed folders & linked external drives)
@@ -282,6 +282,19 @@ CREATE INDEX IF NOT EXISTS idx_media_vectors_key ON media_vectors (vector_key);
 """
 
 
+MIGRATION_V3_SQL = """
+-- Milestone 5: deterministic auto-memory keys, video sprite frame count & keyframe vector lookup
+ALTER TABLE memories ADD COLUMN source_key TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_memories_source_key
+    ON memories (source_key) WHERE source_key IS NOT NULL;
+
+ALTER TABLE media_items ADD COLUMN video_sprite_frames INTEGER;
+
+CREATE INDEX IF NOT EXISTS idx_video_keyframes_vector
+    ON video_keyframes (vector_id) WHERE vector_id IS NOT NULL;
+"""
+
+
 def _apply_v1(conn: sqlite3.Connection) -> None:
     for statement in _split_sql_statements(MIGRATION_V1_SQL):
         conn.execute(statement)
@@ -289,6 +302,11 @@ def _apply_v1(conn: sqlite3.Connection) -> None:
 
 def _apply_v2(conn: sqlite3.Connection) -> None:
     for statement in _split_sql_statements(MIGRATION_V2_SQL):
+        conn.execute(statement)
+
+
+def _apply_v3(conn: sqlite3.Connection) -> None:
+    for statement in _split_sql_statements(MIGRATION_V3_SQL):
         conn.execute(statement)
 
 
@@ -315,6 +333,7 @@ def _split_sql_statements(script: str) -> list[str]:
 MIGRATIONS: list[tuple[int, Callable[[sqlite3.Connection], None]]] = [
     (1, _apply_v1),
     (2, _apply_v2),
+    (3, _apply_v3),
 ]
 
 

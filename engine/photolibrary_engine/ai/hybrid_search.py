@@ -13,6 +13,7 @@ from ..db.connection import DatabaseManager
 from ..db.repository import MediaGridItem, _row_to_grid_item, _sanitize_fts_query
 from .siglip2 import TextEmbedderProtocol
 from .vector_store import VectorStore
+from .video_vector_store import VideoKeyframeVectorStore
 
 _logger = logging.getLogger("photolibrary_engine.search")
 
@@ -108,6 +109,15 @@ class ParsedQuery:
     chips: list[ParsedChip] = field(default_factory=list)
 
 
+def _format_timestamp_ms(ms: int) -> str:
+    total_sec = max(0, int(ms // 1000))
+    mins, secs = divmod(total_sec, 60)
+    hrs, mins = divmod(mins, 60)
+    if hrs > 0:
+        return f"{hrs}:{mins:02d}:{secs:02d}"
+    return f"{mins}:{secs:02d}"
+
+
 @dataclass(frozen=True)
 class HybridSearchHit:
     media: MediaGridItem
@@ -115,6 +125,7 @@ class HybridSearchHit:
     vector_similarity: float | None
     fts_matched: bool
     match_reasons: list[str]
+    matched_timestamp_ms: int | None = None
 
 
 @dataclass(frozen=True)
@@ -339,10 +350,12 @@ class HybridSearchEngine:
         *,
         db: DatabaseManager,
         vector_store: VectorStore,
+        video_vector_store: VideoKeyframeVectorStore | None = None,
         embedder: TextEmbedderProtocol | None = None,
     ) -> None:
         self._db = db
         self._vector_store = vector_store
+        self._video_vector_store = video_vector_store
         self._embedder = embedder
 
     def _load_parser_vocab(
@@ -459,6 +472,8 @@ class HybridSearchEngine:
                        m.geo_country, m.geo_state, m.geo_city, m.thumbhash,
                        (m.thumb_sm_relpath IS NOT NULL) AS has_thumb_sm,
                        (m.thumb_md_relpath IS NOT NULL) AS has_thumb_md,
+                       (m.video_sprite_relpath IS NOT NULL) AS has_video_sprite,
+                       m.video_sprite_frames,
                        m.is_favorite, m.is_hidden, m.availability, m.live_photo_group_id
                 FROM media_items m
                 JOIN sources s ON s.id = m.source_id
@@ -473,7 +488,9 @@ class HybridSearchEngine:
         }
         candidate_ids = set(candidates_by_id.keys())
 
-        indexed_vectors = self._vector_store.count()
+        indexed_vectors = self._vector_store.count() + (
+            self._video_vector_store.count() if self._video_vector_store is not None else 0
+        )
         model_ready = bool(
             self._embedder is not None
             and (
@@ -529,16 +546,38 @@ class HybridSearchEngine:
                 latency_ms=round((time.perf_counter() - t0) * 1000, 2),
             )
 
-        # 2. Channel A: Vector Semantic Similarity (USearch + SigLIP 2)
+        # 2. Channel A: Vector Semantic Similarity (Photos + Timestamped Video Keyframes)
         vector_ranks: dict[str, tuple[int, float]] = {}
+        matched_timestamps: dict[str, int] = {}
         used_vector = False
         if self._embedder is not None and model_ready and indexed_vectors > 0:
             try:
                 q_vec = self._embedder.embed_text(parsed.visual_query)
-                vec_matches = self._vector_store.search(
+                combined_vec_scores: dict[str, float] = {}
+                photo_matches = self._vector_store.search(
                     q_vec,
                     top_k=max(limit * 2, 120),
                     candidate_media_ids=candidate_ids,
+                )
+                for mid, sim in photo_matches:
+                    combined_vec_scores[mid] = sim
+
+                if self._video_vector_store is not None and self._video_vector_store.count() > 0:
+                    vid_matches = self._video_vector_store.search(
+                        q_vec,
+                        top_k=max(limit, 80),
+                        candidate_media_ids=candidate_ids,
+                    )
+                    for mid, ts_ms, sim in vid_matches:
+                        prev = combined_vec_scores.get(mid)
+                        if prev is None or sim > prev:
+                            combined_vec_scores[mid] = sim
+                            matched_timestamps[mid] = ts_ms
+
+                vec_matches = sorted(
+                    combined_vec_scores.items(),
+                    key=lambda pair: pair[1],
+                    reverse=True,
                 )
                 used_vector = True
                 if vec_matches:
@@ -586,10 +625,13 @@ class HybridSearchEngine:
             vec_sim: float | None = None
             reasons = list(struct_reasons)
 
+            ts_ms = matched_timestamps.get(mid)
             if mid in vector_ranks:
                 v_rank, v_sim = vector_ranks[mid]
                 vec_sim = v_sim
                 rrf_score += 1.25 / (rrf_k + v_rank)
+                if ts_ms is not None:
+                    reasons.append(f"Scene @ {_format_timestamp_ms(ts_ms)}")
                 reasons.append(f"Visual {_calibrate_visual_confidence_pct(v_sim)}%")
 
             fts_hit = mid in fts_ranks
@@ -604,6 +646,7 @@ class HybridSearchEngine:
                     vector_similarity=vec_sim,
                     fts_matched=fts_hit,
                     match_reasons=reasons,
+                    matched_timestamp_ms=ts_ms,
                 )
             )
 

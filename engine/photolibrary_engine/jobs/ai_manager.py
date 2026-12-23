@@ -19,12 +19,14 @@ from ..ai.ocr import LocalOcrEngine
 from ..ai.runtime import detect_hardware, is_running_on_battery, set_background_thread_priority
 from ..ai.siglip2 import Siglip2Embedder
 from ..ai.vector_store import VectorStore
+from ..ai.video_vector_store import VideoKeyframeVectorStore
 from ..config import UserSettings
 from ..db.connection import DatabaseManager
 from ..db.repository import CatalogRepository
 from ..events import EventHub
+from ..media.video_intel import extract_video_keyframes, generate_video_sprite
 
-AiJobMode = Literal["embeddings", "ocr", "faces", "all"]
+AiJobMode = Literal["embeddings", "ocr", "faces", "videos", "all"]
 AiJobState = Literal[
     "idle",
     "downloading",
@@ -52,6 +54,9 @@ class AiJobStats:
     ocr_text_found: int = 0
     faces_photos_processed: int = 0
     faces_detected: int = 0
+    videos_processed: int = 0
+    video_sprites_generated: int = 0
+    video_keyframes_indexed: int = 0
     errors_count: int = 0
     recent_errors: list[str] = field(default_factory=list)
 
@@ -66,6 +71,9 @@ class AiJobStats:
             "ocr_text_found": self.ocr_text_found,
             "faces_photos_processed": self.faces_photos_processed,
             "faces_detected": self.faces_detected,
+            "videos_processed": self.videos_processed,
+            "video_sprites_generated": self.video_sprites_generated,
+            "video_keyframes_indexed": self.video_keyframes_indexed,
             "errors_count": self.errors_count,
             "recent_errors": list(self.recent_errors),
         }
@@ -100,8 +108,10 @@ class AiJobManager:
         db: DatabaseManager,
         repository: CatalogRepository,
         thumbnails_dir: Path,
+        video_previews_dir: Path,
         face_crops_dir: Path,
         vector_store: VectorStore,
+        video_vector_store: VideoKeyframeVectorStore,
         biometric_store: BiometricStore,
         embedder: Siglip2Embedder,
         ocr_engine: LocalOcrEngine,
@@ -112,8 +122,10 @@ class AiJobManager:
         self._db = db
         self._repository = repository
         self._thumbnails_dir = thumbnails_dir
+        self._video_previews_dir = video_previews_dir
         self._face_crops_dir = face_crops_dir
         self._vector_store = vector_store
+        self._video_vector_store = video_vector_store
         self._biometric_store = biometric_store
         self._embedder = embedder
         self._ocr_engine = ocr_engine
@@ -196,6 +208,35 @@ class AiJobManager:
             people_count = int(
                 conn.execute("SELECT COUNT(*) FROM people WHERE is_hidden = 0;").fetchone()[0]
             )
+            total_videos = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) FROM media_items
+                    WHERE media_type = 'video' AND availability IN ('available', 'offline');
+                    """
+                ).fetchone()[0]
+            )
+            indexed_videos = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) FROM media_pipeline_state p
+                    JOIN media_items m ON m.id = p.media_id
+                    WHERE m.media_type = 'video'
+                      AND m.availability IN ('available', 'offline')
+                      AND p.embed_state = 'done';
+                    """
+                ).fetchone()[0]
+            )
+            video_sprites_count = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) FROM media_items
+                    WHERE media_type = 'video'
+                      AND availability IN ('available', 'offline')
+                      AND video_sprite_relpath IS NOT NULL;
+                    """
+                ).fetchone()[0]
+            )
 
         return {
             "accelerator_label": hw.accelerator_label,
@@ -214,6 +255,10 @@ class AiJobManager:
             "faces_photos": faces_photos,
             "faces_detected": faces_detected,
             "people_count": people_count,
+            "total_videos": total_videos,
+            "indexed_videos": indexed_videos,
+            "video_sprites_count": video_sprites_count,
+            "video_keyframes_count": self._video_vector_store.count(),
             "indexed_vectors": self._vector_store.count(),
             "job": self._snapshot.to_dict(),
         }
@@ -343,6 +388,14 @@ class AiJobManager:
 
         if mode == "faces" or (mode == "all" and settings.biometrics_enabled):
             self._run_faces_stage(stats, publish)
+            self._face_analyzer.unload()
+
+        if self._cancel_event.is_set():
+            return
+
+        if mode in ("videos", "all"):
+            self._run_videos_stage(stats, publish)
+            self._embedder.unload_vision()
             self._face_analyzer.unload()
 
     def _run_embeddings_stage(
@@ -672,6 +725,233 @@ class AiJobManager:
         stats.stage = "clustering"
         publish("ai.progress", stats, None)
         cluster_faces(self._db, self._biometric_store)
+
+    def _run_videos_stage(
+        self,
+        stats: AiJobStats,
+        publish: Callable[[str, AiJobStats, AiJobState | None], None],
+    ) -> None:
+        """Generate video sprites, extract scene keyframes, embed via SigLIP 2 & scan faces."""
+        import numpy as np
+
+        stats.stage = "videos"
+        if not self._embedder.is_downloaded():
+            publish("ai.downloading", stats, "downloading")
+            self._embedder.ensure_downloaded()
+            publish("ai.progress", stats, "running")
+
+        with self._db.connection() as conn:
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT m.id, m.file_name, m.duration_ms, m.video_sprite_relpath,
+                           p.embed_state, p.embed_model_ver, p.face_state
+                    FROM media_items m
+                    JOIN media_pipeline_state p ON p.media_id = m.id
+                    WHERE m.media_type = 'video'
+                      AND m.availability = 'available'
+                      AND (m.video_sprite_relpath IS NULL
+                           OR p.embed_state IN ('pending', 'failed')
+                           OR p.embed_model_ver IS NULL
+                           OR p.embed_model_ver != ?)
+                    ORDER BY m.captured_at_utc DESC;
+                    """,
+                    (self._embedder.model_version,),
+                ).fetchall()
+            ]
+
+        stats.total_pending = len(rows)
+        stats.processed = 0
+        publish("ai.progress", stats, "running")
+        if not rows:
+            return
+
+        self._video_previews_dir.mkdir(parents=True, exist_ok=True)
+        keyframes_for_faces: list[tuple[str, list[Path]]] = []
+
+        # Phase A: Storyboard sprite + Scene-change keyframe extraction + SigLIP 2 embedding
+        for row in rows:
+            if self._check_control(stats, publish):
+                break
+
+            mid = str(row["id"])
+            ref = self._repository.get_media_file_ref(mid)
+            video_path = self._repository.resolve_original_path(ref) if ref is not None else None
+            now = _utc_now()
+            if video_path is None or not video_path.is_file():
+                stats.processed += 1
+                continue
+
+            dur_ms = int(row["duration_ms"]) if row["duration_ms"] is not None else None
+            try:
+                sprite_rel = str(row["video_sprite_relpath"]) if row["video_sprite_relpath"] else ""
+                if not sprite_rel or not (self._video_previews_dir / sprite_rel).is_file():
+                    sprite = generate_video_sprite(
+                        media_id=mid,
+                        video_path=video_path,
+                        duration_ms=dur_ms,
+                        video_previews_dir=self._video_previews_dir,
+                    )
+                    if sprite is not None:
+                        with self._db.transaction() as conn:
+                            conn.execute(
+                                """
+                                UPDATE media_items
+                                SET video_sprite_relpath = ?, video_sprite_frames = ?,
+                                    updated_at = ?
+                                WHERE id = ?;
+                                """,
+                                (sprite.relpath, sprite.frame_count, now, mid),
+                            )
+                        stats.video_sprites_generated += 1
+
+                kfs = extract_video_keyframes(
+                    media_id=mid,
+                    video_path=video_path,
+                    duration_ms=dur_ms,
+                    video_previews_dir=self._video_previews_dir,
+                )
+                if kfs:
+                    vectors = self._embedder.embed_images([kf.abs_path for kf in kfs])
+                    stats.provider_used = self._embedder.vision_provider_used
+                    payload = [
+                        (kf.timestamp_ms, kf.relpath, vec)
+                        for kf, vec in zip(kfs, vectors, strict=True)
+                    ]
+                    self._video_vector_store.upsert_video_keyframes(
+                        mid,
+                        payload,
+                        model_ver=self._embedder.model_version,
+                    )
+                    stats.video_keyframes_indexed += len(kfs)
+                    keyframes_for_faces.append((mid, [kf.abs_path for kf in kfs]))
+                else:
+                    with self._db.transaction() as conn:
+                        conn.execute(
+                            """
+                            UPDATE media_pipeline_state
+                            SET embed_state = 'done', embed_model_ver = ?, updated_at = ?
+                            WHERE media_id = ?;
+                            """,
+                            (self._embedder.model_version, now, mid),
+                        )
+
+                stats.videos_processed += 1
+            except Exception as exc:
+                stats.errors_count += 1
+                stats.recent_errors.append(f"{row['file_name']}: {exc}")
+                if len(stats.recent_errors) > 30:
+                    stats.recent_errors.pop(0)
+                with self._db.transaction() as conn:
+                    conn.execute(
+                        """
+                        UPDATE media_pipeline_state
+                        SET embed_state = 'failed', last_error = ?, updated_at = ?
+                        WHERE media_id = ?;
+                        """,
+                        (str(exc), now, mid),
+                    )
+            finally:
+                stats.processed += 1
+                publish("ai.progress", stats, None)
+                cur_profile = self._get_settings().resource_profile
+                if cur_profile == "quiet":
+                    time.sleep(0.10)
+                elif cur_profile == "balanced":
+                    time.sleep(0.02)
+
+        # Strictly release SigLIP 2 VRAM before optional keyframe face scanning
+        self._embedder.unload_vision()
+
+        # Phase B: Optional face detection over sampled video keyframes (deduplicated per video)
+        if (
+            not self._cancel_event.is_set()
+            and self._get_settings().biometrics_enabled
+            and keyframes_for_faces
+            and self._face_analyzer.is_downloaded()
+        ):
+            stats.stage = "video_faces"
+            publish("ai.progress", stats, None)
+            self._face_crops_dir.mkdir(parents=True, exist_ok=True)
+            pending_bio: dict[str, object] = {}
+
+            for mid, kf_paths in keyframes_for_faces:
+                if self._check_control(stats, publish):
+                    break
+                now = _utc_now()
+                # Keep clearest non-duplicate faces within the same video (cosine <= 0.72)
+                kept_faces: list[object] = []
+                kept_embs: list[np.ndarray] = []
+                for kf_path in kf_paths:
+                    try:
+                        found = self._face_analyzer.analyze_image(kf_path)
+                    except Exception:
+                        continue
+                    for face in found:
+                        if any(float(np.dot(face.embedding, prev)) > 0.72 for prev in kept_embs):
+                            continue
+                        kept_faces.append(face)
+                        kept_embs.append(face.embedding)
+
+                face_db_rows: list[tuple[object, ...]] = []
+                for face in kept_faces:
+                    face_id = str(uuid.uuid4())
+                    pending_bio[face_id] = face.embedding  # type: ignore[attr-defined]
+                    crop_path = self._face_crops_dir / f"{face_id}.webp"
+                    tmp_crop = crop_path.with_suffix(".webp.tmp")
+                    face.crop_image.save(  # type: ignore[attr-defined]
+                        tmp_crop, format="WEBP", quality=82, method=4
+                    )
+                    tmp_crop.replace(crop_path)
+                    face_db_rows.append(
+                        (
+                            face_id,
+                            mid,
+                            face.bbox_x,  # type: ignore[attr-defined]
+                            face.bbox_y,  # type: ignore[attr-defined]
+                            face.bbox_w,  # type: ignore[attr-defined]
+                            face.bbox_h,  # type: ignore[attr-defined]
+                            face.det_confidence,  # type: ignore[attr-defined]
+                            face.quality_score,  # type: ignore[attr-defined]
+                            face_id,
+                            now,
+                            now,
+                        )
+                    )
+
+                with self._db.transaction() as conn:
+                    conn.execute(
+                        "DELETE FROM face_detections "
+                        "WHERE media_id = ? AND assignment_source = 'auto';",
+                        (mid,),
+                    )
+                    if face_db_rows:
+                        conn.executemany(
+                            """
+                            INSERT INTO face_detections (
+                                id, media_id, bbox_x, bbox_y, bbox_w, bbox_h,
+                                det_confidence, quality_score, embedding_ref,
+                                assignment_source, created_at, updated_at
+                            )
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'auto', ?, ?);
+                            """,
+                            face_db_rows,
+                        )
+                    conn.execute(
+                        """
+                        UPDATE media_pipeline_state
+                        SET face_state = 'done', face_model_ver = ?, updated_at = ?
+                        WHERE media_id = ?;
+                        """,
+                        (self._face_analyzer.model_version, now, mid),
+                    )
+                stats.faces_detected += len(kept_faces)
+
+            if pending_bio:
+                self._biometric_store.put_many(pending_bio)  # type: ignore[arg-type]
+                self._face_analyzer.unload()
+                cluster_faces(self._db, self._biometric_store)
 
     async def pause(self) -> AiJobSnapshot:
         if self.is_active and not self._pause_event.is_set():

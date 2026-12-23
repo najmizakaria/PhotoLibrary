@@ -31,6 +31,7 @@ import type {
 } from "../api/types";
 import { LightboxModal } from "./LightboxModal";
 import { SyncBar } from "./SyncBar";
+import { VideoHoverPreview, computeHoverRatio } from "./VideoHoverPreview";
 
 interface PhotosViewProps {
   sources: MediaSource[];
@@ -116,6 +117,8 @@ export function PhotosView({
   const [searchInput, setSearchInput] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
+  const [hoveredVideoId, setHoveredVideoId] = useState<string | null>(null);
+  const [hoverRatio, setHoverRatio] = useState(0);
 
   // Multi-select curation state
   const [selectMode, setSelectMode] = useState(false);
@@ -681,6 +684,19 @@ export function PhotosView({
                         key={item.id}
                         type="button"
                         className={`photo-tile ${isSelected ? "selected" : ""}`}
+                        onMouseEnter={() => {
+                          if (item.media_type === "video" && !selectMode) {
+                            setHoveredVideoId(item.id);
+                          }
+                        }}
+                        onMouseMove={(e) => {
+                          if (item.media_type === "video" && !selectMode) {
+                            setHoverRatio(computeHoverRatio(e));
+                          }
+                        }}
+                        onMouseLeave={() => {
+                          if (hoveredVideoId === item.id) setHoveredVideoId(null);
+                        }}
                         onClick={() => {
                           if (selectMode) {
                             toggleSelect(item.id);
@@ -715,6 +731,14 @@ export function PhotosView({
                             )}
                             <span>{item.file_name}</span>
                           </div>
+                        )}
+
+                        {item.media_type === "video" && !selectMode && (
+                          <VideoHoverPreview
+                            item={item}
+                            active={hoveredVideoId === item.id}
+                            hoverRatio={hoverRatio}
+                          />
                         )}
 
                         {selectMode && (

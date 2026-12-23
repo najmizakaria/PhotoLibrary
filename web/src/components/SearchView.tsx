@@ -21,6 +21,7 @@ import type {
   SafeDeleteMode,
 } from "../api/types";
 import { LightboxModal } from "./LightboxModal";
+import { VideoHoverPreview, computeHoverRatio } from "./VideoHoverPreview";
 
 interface SearchViewProps {
   aiOverview: AiOverview | null;
@@ -61,6 +62,8 @@ export function SearchView({
   const [searching, setSearching] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
+  const [hoveredVideoId, setHoveredVideoId] = useState<string | null>(null);
+  const [hoverRatio, setHoverRatio] = useState(0);
 
   const runSearch = useCallback(async (q: string, disabled: string[]) => {
     const trimmed = q.trim();
@@ -230,6 +233,16 @@ export function SearchView({
                   </strong>{" "}
                   photos
                 </span>
+                {aiOverview.total_videos > 0 && (
+                  <span>
+                    Videos:{" "}
+                    <strong>
+                      {aiOverview.indexed_videos.toLocaleString()} /{" "}
+                      {aiOverview.total_videos.toLocaleString()}
+                    </strong>{" "}
+                    ({aiOverview.video_keyframes_count.toLocaleString()} keyframes)
+                  </span>
+                )}
                 {aiOverview.on_battery && (
                   <span className="pill pill-offline">
                     <BatteryWarning size={12} aria-hidden="true" />
@@ -263,6 +276,18 @@ export function SearchView({
                 <FileText size={14} aria-hidden="true" />
                 Run Local OCR
               </button>
+              {aiOverview.total_videos > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={isAiRunning}
+                  onClick={() => onStartAi("videos")}
+                  title="Generate hover-scrub storyboard sprites and index video scene keyframes for timestamped search"
+                >
+                  <Film size={14} aria-hidden="true" />
+                  Index Videos
+                </button>
+              )}
             </div>
           </div>
 
@@ -290,14 +315,24 @@ export function SearchView({
                       {job.state === "downloading" &&
                         "Downloading SigLIP 2 Base ONNX model (~480 MB, one-time)..."}
                       {job.state === "running" &&
-                        `Running ${job.stats.stage === "ocr" ? "Local OCR" : "Visual AI Embeddings"} (${job.stats.processed}/${job.stats.total_pending})...`}
+                        `Running ${
+                          job.stats.stage === "ocr"
+                            ? "Local OCR"
+                            : job.stats.stage === "videos"
+                              ? "Video Sprites & Keyframes"
+                              : job.stats.stage === "video_faces"
+                                ? "Video Keyframe Faces"
+                                : "Visual AI Embeddings"
+                        } (${job.stats.processed}/${job.stats.total_pending})...`}
                       {job.state === "paused" &&
                         `AI indexing paused (${job.stats.processed}/${job.stats.total_pending})`}
                       {job.state === "paused_battery" &&
                         "AI indexing auto-paused on battery power (plug in or change Settings to resume)"}
                       {job.state === "cancelling" && "Stopping AI job & releasing VRAM..."}
                       {job.state === "completed" &&
-                        `AI job finished — ${job.stats.embedded} embedded, ${job.stats.ocr_processed} OCR scanned (${job.stats.ocr_text_found} with text)`}
+                        (job.mode === "videos"
+                          ? `Video AI finished — ${job.stats.videos_processed} video(s), ${job.stats.video_sprites_generated} sprite(s), ${job.stats.video_keyframes_indexed} searchable keyframe(s)`
+                          : `AI job finished — ${job.stats.embedded} embedded, ${job.stats.ocr_processed} OCR scanned (${job.stats.ocr_text_found} with text)`)}
                       {job.state === "failed" && `AI job failed: ${job.last_error ?? "Unknown error"}`}
                     </div>
                     {job.stats.provider_used && job.stats.provider_used !== "unloaded" && (
@@ -387,6 +422,15 @@ export function SearchView({
                     key={item.id}
                     type="button"
                     className="photo-tile search-result-tile"
+                    onMouseEnter={() => {
+                      if (item.media_type === "video") setHoveredVideoId(item.id);
+                    }}
+                    onMouseMove={(e) => {
+                      if (item.media_type === "video") setHoverRatio(computeHoverRatio(e));
+                    }}
+                    onMouseLeave={() => {
+                      if (hoveredVideoId === item.id) setHoveredVideoId(null);
+                    }}
                     onClick={() => setLightboxIndex(idx)}
                     style={
                       item.thumbhash
@@ -411,6 +455,13 @@ export function SearchView({
                         <span>{item.file_name}</span>
                       </div>
                     )}
+                    {item.media_type === "video" && (
+                      <VideoHoverPreview
+                        item={item}
+                        active={hoveredVideoId === item.id}
+                        hoverRatio={hoverRatio}
+                      />
+                    )}
                     <div className="search-match-badges">
                       {hit.match_reasons.slice(0, 2).map((reason) => (
                         <span key={reason} className="search-match-badge">
@@ -432,6 +483,7 @@ export function SearchView({
           index={lightboxIndex}
           albums={albums}
           safeDeleteMode={safeDeleteMode}
+          initialTimestampMs={result.hits[lightboxIndex]?.matched_timestamp_ms ?? null}
           onClose={() => setLightboxIndex(null)}
           onNavigate={(nextIdx) => setLightboxIndex(nextIdx)}
           onMediaChanged={() => {

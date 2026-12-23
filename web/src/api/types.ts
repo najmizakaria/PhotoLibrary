@@ -115,6 +115,8 @@ export interface MediaItem {
   thumbhash: string | null;
   has_thumb_sm: boolean;
   has_thumb_md: boolean;
+  has_video_sprite?: boolean;
+  video_sprite_frames?: number | null;
   is_favorite: boolean;
   is_hidden: boolean;
   availability: MediaAvailability;
@@ -288,7 +290,7 @@ export interface FolderPickResult {
   cancelled: boolean;
 }
 
-export type AiJobMode = "embeddings" | "ocr" | "faces" | "all";
+export type AiJobMode = "embeddings" | "ocr" | "faces" | "videos" | "all";
 export type AiJobState =
   | "idle"
   | "downloading"
@@ -309,6 +311,9 @@ export interface AiJobStats {
   ocr_text_found: number;
   faces_photos_processed: number;
   faces_detected: number;
+  videos_processed: number;
+  video_sprites_generated: number;
+  video_keyframes_indexed: number;
   errors_count: number;
   recent_errors: string[];
 }
@@ -339,6 +344,10 @@ export interface AiOverview {
   faces_photos: number;
   faces_detected: number;
   people_count: number;
+  total_videos: number;
+  indexed_videos: number;
+  video_sprites_count: number;
+  video_keyframes_count: number;
   indexed_vectors: number;
   job: AiJobStatus;
 }
@@ -355,6 +364,7 @@ export interface HybridSearchHit {
   vector_similarity: number | null;
   fts_matched: boolean;
   match_reasons: string[];
+  matched_timestamp_ms: number | null;
 }
 
 export interface HybridSearchResponse {
@@ -368,4 +378,33 @@ export interface HybridSearchResponse {
   model_ready: boolean;
   indexed_vectors: number;
   latency_ms: number;
+}
+
+export type MemoryType = "on_this_day" | "yearly" | "trip" | "event" | "person";
+
+export interface MemoryItem {
+  id: string;
+  memory_type: MemoryType;
+  title: string;
+  subtitle: string | null;
+  start_date: string | null;
+  end_date: string | null;
+  cover_media_id: string | null;
+  is_user_edited: boolean;
+  is_dismissed: boolean;
+  item_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MemoryDetail {
+  memory: MemoryItem;
+  items: MediaItem[];
+}
+
+export interface MemoryGenerateResult {
+  created: number;
+  updated: number;
+  skipped_dismissed: number;
+  total_active: number;
 }

@@ -2045,10 +2045,57 @@ select:focus-visible {
   margin-bottom: 14px;
 }
 
+.person-faces-header-sticky {
+  position: sticky;
+  top: -28px;
+  z-index: 20;
+  background: var(--bg-card);
+  margin: -20px -20px 14px;
+  padding: 16px 20px 14px;
+  border-bottom: 1px solid var(--border);
+  border-top-left-radius: var(--radius-lg);
+  border-top-right-radius: var(--radius-lg);
+}
+
+.person-faces-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.move-person-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.move-person-select {
+  height: 32px;
+  padding: 0 10px;
+  font-size: 12.5px;
+  max-width: 210px;
+}
+
 .faces-review-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(136px, 1fr));
   gap: 12px;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.faces-review-grid.is-dragging {
+  cursor: crosshair;
+}
+
+.drag-marquee-box {
+  position: fixed;
+  z-index: 90;
+  pointer-events: none;
+  border: 1.5px solid var(--accent);
+  background: rgba(59, 130, 246, 0.18);
+  border-radius: 6px;
 }
 
 .face-review-card {
@@ -2132,4 +2179,206 @@ select:focus-visible {
   height: 24px;
   border-radius: 999px;
   object-fit: cover;
+}
+
+/* Milestone 5: Video Hover-Scrub Storyboard Preview */
+.video-scrub-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  pointer-events: none;
+  background: #0b1120;
+}
+
+.video-scrub-frame {
+  width: 100%;
+  height: 100%;
+  background-repeat: no-repeat;
+}
+
+.video-scrub-time {
+  position: absolute;
+  top: 7px;
+  left: 7px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: rgba(15, 23, 42, 0.85);
+  color: #f8fafc;
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.video-scrub-track {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 4px;
+  background: rgba(255, 255, 255, 0.28);
+}
+
+.video-scrub-fill {
+  height: 100%;
+  background: var(--accent);
+}
+
+/* Milestone 5: Memories & Auto-Collections */
+.memories-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(270px, 1fr));
+  gap: 18px;
+}
+
+.memory-hero-card {
+  position: relative;
+  aspect-ratio: 4 / 3;
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  transition: transform 160ms ease, border-color 160ms ease;
+}
+
+.memory-hero-card:hover {
+  transform: translateY(-2px);
+  border-color: var(--accent);
+}
+
+.memory-hero-card.dismissed {
+  opacity: 0.62;
+}
+
+.memory-hero-click {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: var(--bg-subtle);
+  cursor: pointer;
+  text-align: left;
+}
+
+.memory-hero-click img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.memory-hero-fallback {
+  width: 100%;
+  height: 100%;
+  display: grid;
+  place-items: center;
+  color: var(--text-muted);
+}
+
+.memory-hero-gradient {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    to top,
+    rgba(10, 15, 28, 0.92) 0%,
+    rgba(10, 15, 28, 0.42) 45%,
+    rgba(10, 15, 28, 0.1) 100%
+  );
+}
+
+.memory-type-badge {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.78);
+  backdrop-filter: blur(6px);
+  color: #f8fafc;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.memory-hero-info {
+  position: absolute;
+  left: 14px;
+  right: 14px;
+  bottom: 14px;
+  color: #ffffff;
+}
+
+.memory-hero-title {
+  margin: 0 0 3px;
+  font-size: 17px;
+  font-weight: 700;
+  line-height: 1.25;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+}
+
+.memory-hero-sub {
+  margin: 0;
+  font-size: 12.5px;
+  color: rgba(241, 245, 249, 0.88);
+}
+
+.memory-quick-dismiss {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 3;
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(15, 23, 42, 0.65);
+  color: #f8fafc;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 140ms ease, background-color 140ms ease;
+}
+
+.memory-hero-card:hover .memory-quick-dismiss,
+.memory-quick-dismiss:focus-visible {
+  opacity: 1;
+}
+
+.memory-quick-dismiss:hover {
+  background: rgba(220, 38, 38, 0.85);
+}
+
+.memory-edit-form {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 12px;
+  align-items: end;
+}
+
+.memory-media-card {
+  position: relative;
+}
+
+.memory-media-tile {
+  width: 100%;
+}
+
+.memory-item-actions {
+  position: absolute;
+  top: 7px;
+  right: 7px;
+  z-index: 6;
+  display: flex;
+  gap: 4px;
+  opacity: 0;
+  transition: opacity 140ms ease;
+}
+
+.memory-media-card:hover .memory-item-actions,
+.memory-media-card:focus-within .memory-item-actions {
+  opacity: 1;
 }
