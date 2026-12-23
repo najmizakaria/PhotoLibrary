@@ -31,6 +31,8 @@ import {
 } from "lucide-react";
 import { engineApi, faceCropUrl } from "../api/client";
 import type { AiOverview, FaceDetection, Person } from "../api/types";
+import { GridZoomControl, GridZoomHud } from "./GridZoomControl";
+import { FACE_ZOOM_STOPS, useGridZoom } from "../hooks/useGridZoom";
 
 interface PeopleViewProps {
   aiOverview: AiOverview | null;
@@ -82,6 +84,15 @@ export function PeopleView({
   const suppressClickRef = useRef(false);
   const selectedFaceIdsRef = useRef<Set<string>>(selectedFaceIds);
   selectedFaceIdsRef.current = selectedFaceIds;
+
+  const faceZoom = useGridZoom({
+    storageKey: "photolibrary.gridZoom.faces",
+    stops: FACE_ZOOM_STOPS,
+    defaultCols: 6,
+    minTilePx: 56,
+    enabled: selectedPerson !== null,
+    containerRef: facesGridRef,
+  });
 
   const loadPeople = useCallback(async () => {
     setLoading(true);
@@ -602,6 +613,17 @@ export function PeopleView({
               </p>
             </div>
             <div className="person-faces-actions">
+              <GridZoomControl
+                effectiveCols={faceZoom.effectiveCols}
+                sliderValue={faceZoom.sliderValue}
+                sliderMax={faceZoom.sliderMax}
+                canZoomIn={faceZoom.canZoomIn}
+                canZoomOut={faceZoom.canZoomOut}
+                onZoomIn={() => faceZoom.zoomIn()}
+                onZoomOut={() => faceZoom.zoomOut()}
+                onSliderChange={faceZoom.setFromSlider}
+                onReset={faceZoom.resetZoom}
+              />
               {selectedFaceIds.size > 0 ? (
                 <>
                   {otherPeopleOptions.length > 0 && (
@@ -694,7 +716,9 @@ export function PeopleView({
 
           <div
             ref={facesGridRef}
-            className={`faces-review-grid ${marqueeRect ? "is-dragging" : ""}`}
+            className={`faces-review-grid faces-review-grid-zoomable ${marqueeRect ? "is-dragging" : ""}`}
+            data-density={faceZoom.densityTier}
+            style={faceZoom.gridStyle}
             onMouseDown={handleGridMouseDown}
           >
             {personFaces.map((face, idx) => {
@@ -704,6 +728,7 @@ export function PeopleView({
                 <div
                   key={face.id}
                   data-face-id={face.id}
+                  data-zoom-anchor-id={face.id}
                   className={`face-review-card ${isSelected ? "selected" : ""}`}
                 >
                   <button
@@ -758,6 +783,15 @@ export function PeopleView({
             />
           )}
         </section>
+
+        <GridZoomHud
+          visible={faceZoom.hudVisible}
+          effectiveCols={faceZoom.effectiveCols}
+          tierLabel={faceZoom.tierLabel}
+          densityTier={faceZoom.densityTier}
+          sliderValue={faceZoom.sliderValue}
+          sliderMax={faceZoom.sliderMax}
+        />
       </div>
     );
   }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import {
   BatteryWarning,
   CircleDot,
@@ -21,9 +21,11 @@ import type {
   HybridSearchResponse,
   SafeDeleteMode,
 } from "../api/types";
+import { GridZoomControl, GridZoomHud } from "./GridZoomControl";
 import { LightboxModal } from "./LightboxModal";
 import { LivePhotoHoverPreview } from "./LivePhotoHoverPreview";
 import { VideoHoverPreview, computeHoverRatio } from "./VideoHoverPreview";
+import { PHOTO_ZOOM_STOPS, useGridZoom } from "../hooks/useGridZoom";
 
 interface SearchViewProps {
   aiOverview: AiOverview | null;
@@ -67,6 +69,22 @@ export function SearchView({
   const [hoveredVideoId, setHoveredVideoId] = useState<string | null>(null);
   const [hoveredLiveId, setHoveredLiveId] = useState<string | null>(null);
   const [hoverRatio, setHoverRatio] = useState(0);
+  const resultsWrapRef = useRef<HTMLDivElement | null>(null);
+  const zoom = useGridZoom({
+    storageKey: "photolibrary.gridZoom.photos",
+    stops: PHOTO_ZOOM_STOPS,
+    defaultCols: 6,
+    minTilePx: 48,
+    enabled: lightboxIndex === null && Boolean(result && result.hits.length > 0),
+    containerRef: resultsWrapRef,
+  });
+
+  useEffect(() => {
+    if (zoom.densityTier === "dense") {
+      setHoveredVideoId(null);
+      setHoveredLiveId(null);
+    }
+  }, [zoom.densityTier]);
 
   const runSearch = useCallback(async (q: string, disabled: string[]) => {
     const trimmed = q.trim();
@@ -384,19 +402,34 @@ export function SearchView({
       {error && <div className="banner banner-error">{error}</div>}
 
       {result && (
-        <section aria-label="Search results">
+        <section ref={resultsWrapRef} aria-label="Search results">
           <div className="search-results-meta">
-            <strong>{result.total.toLocaleString()} result(s)</strong>
-            <span>
-              {result.latency_ms} ms •{" "}
-              {result.used_vector_search && result.used_fts_search
-                ? "Hybrid Visual + Text/OCR (RRF)"
-                : result.used_vector_search
-                  ? "Visual Semantic Search"
-                  : result.used_fts_search
-                    ? "Text / Location / OCR Search"
-                    : "Structured Metadata Search"}
-            </span>
+            <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+              <strong>{result.total.toLocaleString()} result(s)</strong>
+              <span>
+                {result.latency_ms} ms •{" "}
+                {result.used_vector_search && result.used_fts_search
+                  ? "Hybrid Visual + Text/OCR (RRF)"
+                  : result.used_vector_search
+                    ? "Visual Semantic Search"
+                    : result.used_fts_search
+                      ? "Text / Location / OCR Search"
+                      : "Structured Metadata Search"}
+              </span>
+            </div>
+            {result.hits.length > 0 && (
+              <GridZoomControl
+                effectiveCols={zoom.effectiveCols}
+                sliderValue={zoom.sliderValue}
+                sliderMax={zoom.sliderMax}
+                canZoomIn={zoom.canZoomIn}
+                canZoomOut={zoom.canZoomOut}
+                onZoomIn={() => zoom.zoomIn()}
+                onZoomOut={() => zoom.zoomOut()}
+                onSliderChange={zoom.setFromSlider}
+                onReset={zoom.resetZoom}
+              />
+            )}
           </div>
 
           {result.visual_query && !result.used_vector_search && result.total === 0 && (
@@ -417,21 +450,30 @@ export function SearchView({
               <span>Try broader terms, dismiss a filter chip, or run Visual AI / OCR indexing.</span>
             </div>
           ) : (
-            <div className="photo-grid">
+            <div
+              className="photo-grid photo-grid-zoomable"
+              data-density={zoom.densityTier}
+              style={zoom.gridStyle}
+            >
               {result.hits.map((hit, idx) => {
                 const item = hit.media;
                 const isLive = item.media_type === "photo" && Boolean(item.has_motion_video);
+                const allowHoverPlayback = zoom.densityTier !== "dense";
                 return (
                   <button
                     key={item.id}
                     type="button"
+                    data-zoom-anchor-id={item.id}
                     className="photo-tile search-result-tile"
                     onMouseEnter={() => {
+                      if (!allowHoverPlayback) return;
                       if (item.media_type === "video") setHoveredVideoId(item.id);
                       if (isLive) setHoveredLiveId(item.id);
                     }}
                     onMouseMove={(e) => {
-                      if (item.media_type === "video") setHoverRatio(computeHoverRatio(e));
+                      if (item.media_type === "video" && allowHoverPlayback) {
+                        setHoverRatio(computeHoverRatio(e));
+                      }
                     }}
                     onMouseLeave={() => {
                       if (hoveredVideoId === item.id) setHoveredVideoId(null);
@@ -461,7 +503,7 @@ export function SearchView({
                         <span>{item.file_name}</span>
                       </div>
                     )}
-                    {item.media_type === "video" && (
+                    {item.media_type === "video" && allowHoverPlayback && (
                       <VideoHoverPreview
                         item={item}
                         active={hoveredVideoId === item.id}
@@ -470,12 +512,14 @@ export function SearchView({
                     )}
                     {isLive && (
                       <>
-                        <LivePhotoHoverPreview
-                          item={item}
-                          active={hoveredLiveId === item.id}
-                        />
+                        {allowHoverPlayback && (
+                          <LivePhotoHoverPreview
+                            item={item}
+                            active={hoveredLiveId === item.id}
+                          />
+                        )}
                         <span
-                          className={`photo-tile-live-badge ${hoveredLiveId === item.id ? "playing" : ""}`}
+                          className={`tile-live-badge ${hoveredLiveId === item.id ? "playing" : ""}`}
                           title={
                             item.motion_type === "android_motion"
                               ? "Motion Photo — hover to preview"
@@ -517,6 +561,14 @@ export function SearchView({
           }}
         />
       )}
+      <GridZoomHud
+        visible={zoom.hudVisible}
+        effectiveCols={zoom.effectiveCols}
+        tierLabel={zoom.tierLabel}
+        densityTier={zoom.densityTier}
+        sliderValue={zoom.sliderValue}
+        sliderMax={zoom.sliderMax}
+      />
     </div>
   );
 }

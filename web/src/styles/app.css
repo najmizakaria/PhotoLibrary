@@ -976,6 +976,9 @@ select:focus-visible {
   position: absolute;
   top: 7px;
   left: 7px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
   padding: 2px 6px;
   border-radius: 999px;
   background: rgba(15, 23, 42, 0.72);
@@ -1909,8 +1912,10 @@ select:focus-visible {
 
 .search-results-meta {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
   margin-bottom: 12px;
   font-size: 13.5px;
   color: var(--text-secondary);
@@ -2545,4 +2550,342 @@ select:focus-visible {
   color: #60a5fa;
   font-weight: 700;
   letter-spacing: 0.06em;
+}
+
+/* Adaptive Grid Zoom (Ctrl + Scroll / Pinch / Slider) */
+.grid-zoom-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 32px;
+  padding: 0 6px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.grid-zoom-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  padding: 0;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.grid-zoom-btn:hover:not(:disabled) {
+  background: var(--bg-card);
+  color: var(--text-primary);
+}
+
+.grid-zoom-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.grid-zoom-slider {
+  width: 70px;
+  height: 4px;
+  margin: 0 2px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.grid-zoom-count {
+  border: 0;
+  background: var(--bg-card);
+  color: var(--text-secondary);
+  border-radius: 5px;
+  padding: 2px 6px;
+  min-width: 30px;
+  font-size: 11.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: color 120ms ease, background-color 120ms ease;
+}
+
+.grid-zoom-count:hover {
+  color: var(--accent);
+}
+
+/* Zoomable Photo Grid Density Tiers */
+.photo-grid-zoomable {
+  grid-template-columns: repeat(var(--grid-cols, 6), minmax(0, 1fr));
+}
+
+.photo-grid-zoomable[data-density="large"] {
+  gap: 8px;
+}
+
+.photo-grid-zoomable[data-density="large"] .photo-tile {
+  border-radius: 10px;
+}
+
+.photo-grid-zoomable[data-density="comfortable"] {
+  gap: 6px;
+}
+
+.photo-grid-zoomable[data-density="comfortable"] .photo-tile {
+  border-radius: 8px;
+}
+
+.photo-grid-zoomable[data-density="compact"] {
+  gap: 3px;
+}
+
+.photo-grid-zoomable[data-density="compact"] .photo-tile {
+  border-radius: 4px;
+}
+
+.photo-grid-zoomable[data-density="compact"] .tile-source-tag,
+.photo-grid-zoomable[data-density="compact"] .search-match-badges {
+  display: none;
+}
+
+.photo-grid-zoomable[data-density="compact"] .tile-video-badge {
+  top: 4px;
+  right: 4px;
+  padding: 1px 5px;
+  font-size: 10px;
+  gap: 2px;
+}
+
+.photo-grid-zoomable[data-density="compact"] .tile-live-badge {
+  top: 4px;
+  left: 4px;
+  padding: 1px 4px;
+  font-size: 9px;
+}
+
+.photo-grid-zoomable[data-density="compact"] .tile-fav-badge {
+  width: 20px;
+  height: 20px;
+  bottom: 4px;
+  left: 4px;
+}
+
+.photo-grid-zoomable[data-density="compact"] .tile-offline-badge {
+  width: 20px;
+  height: 20px;
+  bottom: 4px;
+  right: 4px;
+}
+
+.photo-grid-zoomable[data-density="compact"] .tile-select-check {
+  width: 19px;
+  height: 19px;
+  top: 5px;
+  left: 5px;
+}
+
+/* Ultra-Dense Mosaic (Samsung Gallery / Apple Photos overview) */
+.photo-grid-zoomable[data-density="dense"] {
+  gap: 2px;
+}
+
+.photo-grid-zoomable[data-density="dense"] .photo-tile {
+  border-radius: 2px;
+}
+
+.photo-grid-zoomable[data-density="dense"] .photo-tile:hover img {
+  transform: none;
+}
+
+.photo-grid-zoomable[data-density="dense"] .photo-tile:hover {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  z-index: 2;
+}
+
+.photo-grid-zoomable[data-density="dense"] .tile-source-tag,
+.photo-grid-zoomable[data-density="dense"] .tile-live-badge,
+.photo-grid-zoomable[data-density="dense"] .tile-offline-badge,
+.photo-grid-zoomable[data-density="dense"] .tile-video-duration,
+.photo-grid-zoomable[data-density="dense"] .search-match-badges,
+.photo-grid-zoomable[data-density="dense"] .memory-item-actions {
+  display: none;
+}
+
+.photo-grid-zoomable[data-density="dense"] .tile-video-badge {
+  top: 3px;
+  right: 3px;
+  padding: 3px;
+  gap: 0;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.72);
+}
+
+.photo-grid-zoomable[data-density="dense"] .tile-fav-badge {
+  width: 16px;
+  height: 16px;
+  bottom: 3px;
+  left: 3px;
+}
+
+.photo-grid-zoomable[data-density="dense"] .tile-select-check {
+  width: 16px;
+  height: 16px;
+  top: 3px;
+  left: 3px;
+}
+
+.photo-grid-zoomable[data-density="dense"] .photo-tile.selected {
+  outline: 2.5px solid var(--accent);
+  outline-offset: -2.5px;
+}
+
+.photo-grid-zoomable[data-density="dense"] .photo-tile-fallback span {
+  display: none;
+}
+
+/* Adaptive Section Spacing & Compact Headers */
+.timeline-sections[data-density="compact"] {
+  gap: 18px;
+}
+
+.timeline-sections[data-density="compact"] .timeline-date-header {
+  margin-bottom: 7px;
+}
+
+.timeline-sections[data-density="compact"] .timeline-date-header h2 {
+  font-size: 15px;
+}
+
+.timeline-sections[data-density="dense"] {
+  gap: 14px;
+}
+
+.timeline-sections[data-density="dense"] .timeline-date-header {
+  margin-bottom: 5px;
+}
+
+.timeline-sections[data-density="dense"] .timeline-date-header h2 {
+  font-size: 15px;
+  letter-spacing: -0.01em;
+}
+
+/* Zoomable Face Review Grid (People -> Review Grouped Faces) */
+.faces-review-grid-zoomable {
+  grid-template-columns: repeat(var(--grid-cols, 6), minmax(0, 1fr));
+}
+
+.faces-review-grid-zoomable[data-density="large"] {
+  gap: 14px;
+}
+
+.faces-review-grid-zoomable[data-density="comfortable"] {
+  gap: 10px;
+}
+
+.faces-review-grid-zoomable[data-density="compact"] {
+  gap: 5px;
+}
+
+.faces-review-grid-zoomable[data-density="compact"] .face-review-card {
+  border-radius: 6px;
+}
+
+.faces-review-grid-zoomable[data-density="compact"] .face-review-footer {
+  padding: 4px 5px;
+  gap: 4px;
+}
+
+.faces-review-grid-zoomable[data-density="compact"] .face-review-footer .dup-stats {
+  font-size: 10.5px;
+}
+
+.faces-review-grid-zoomable[data-density="compact"] .tile-select-check {
+  width: 18px;
+  height: 18px;
+  top: 4px;
+  left: 4px;
+}
+
+.faces-review-grid-zoomable[data-density="dense"] {
+  gap: 3px;
+}
+
+.faces-review-grid-zoomable[data-density="dense"] .face-review-card {
+  border-radius: 4px;
+}
+
+.faces-review-grid-zoomable[data-density="dense"] .face-review-footer,
+.faces-review-grid-zoomable[data-density="dense"] .face-lock-badge {
+  display: none;
+}
+
+.faces-review-grid-zoomable[data-density="dense"] .tile-select-check {
+  width: 16px;
+  height: 16px;
+  top: 3px;
+  left: 3px;
+}
+
+/* Floating Zoom HUD Pill */
+.grid-zoom-hud {
+  position: fixed;
+  bottom: 22px;
+  left: 50%;
+  transform: translateX(-50%) translateY(10px);
+  z-index: 95;
+  pointer-events: none;
+  opacity: 0;
+  padding: 9px 16px;
+  border-radius: 12px;
+  background: rgba(15, 23, 42, 0.9);
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  backdrop-filter: blur(10px);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+  color: #f8fafc;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  min-width: 220px;
+  transition: opacity 160ms ease, transform 160ms ease;
+}
+
+.grid-zoom-hud.visible {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0);
+}
+
+.grid-zoom-hud-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.grid-zoom-hud-sep {
+  opacity: 0.5;
+}
+
+.grid-zoom-hud-bar {
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.16);
+  overflow: hidden;
+}
+
+.grid-zoom-hud-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 120ms ease;
+}
+
+.grid-zoom-hud-hint {
+  font-size: 11px;
+  color: rgba(226, 232, 240, 0.72);
 }

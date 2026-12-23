@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import {
   ArrowLeft,
   Calendar,
@@ -24,9 +24,11 @@ import type {
   MemoryType,
   SafeDeleteMode,
 } from "../api/types";
+import { GridZoomControl, GridZoomHud } from "./GridZoomControl";
 import { LightboxModal } from "./LightboxModal";
 import { LivePhotoHoverPreview } from "./LivePhotoHoverPreview";
 import { VideoHoverPreview, computeHoverRatio } from "./VideoHoverPreview";
+import { PHOTO_ZOOM_STOPS, useGridZoom } from "../hooks/useGridZoom";
 
 interface MemoriesViewProps {
   albums: Album[];
@@ -69,6 +71,22 @@ export function MemoriesView({ albums, safeDeleteMode, onLibraryChanged }: Memor
   const [hoveredVideoId, setHoveredVideoId] = useState<string | null>(null);
   const [hoveredLiveId, setHoveredLiveId] = useState<string | null>(null);
   const [hoverRatio, setHoverRatio] = useState(0);
+  const detailContainerRef = useRef<HTMLDivElement | null>(null);
+  const zoom = useGridZoom({
+    storageKey: "photolibrary.gridZoom.photos",
+    stops: PHOTO_ZOOM_STOPS,
+    defaultCols: 6,
+    minTilePx: 48,
+    enabled: activeDetail !== null && lightboxIndex === null,
+    containerRef: detailContainerRef,
+  });
+
+  useEffect(() => {
+    if (zoom.densityTier === "dense") {
+      setHoveredVideoId(null);
+      setHoveredLiveId(null);
+    }
+  }, [zoom.densityTier]);
 
   const loadMemories = useCallback(async () => {
     setLoading(true);
@@ -226,7 +244,7 @@ export function MemoriesView({ albums, safeDeleteMode, onLibraryChanged }: Memor
     const { memory, items } = activeDetail;
     const meta = TYPE_META[memory.memory_type];
     return (
-      <div className="page-container">
+      <div className="page-container" ref={detailContainerRef}>
         <div className="album-context-banner">
           <button
             type="button"
@@ -254,7 +272,18 @@ export function MemoriesView({ albums, safeDeleteMode, onLibraryChanged }: Memor
             </div>
           </div>
 
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+            <GridZoomControl
+              effectiveCols={zoom.effectiveCols}
+              sliderValue={zoom.sliderValue}
+              sliderMax={zoom.sliderMax}
+              canZoomIn={zoom.canZoomIn}
+              canZoomOut={zoom.canZoomOut}
+              onZoomIn={() => zoom.zoomIn()}
+              onZoomOut={() => zoom.zoomOut()}
+              onSliderChange={zoom.setFromSlider}
+              onReset={zoom.resetZoom}
+            />
             {items.length > 0 && (
               <button
                 type="button"
@@ -348,21 +377,28 @@ export function MemoriesView({ albums, safeDeleteMode, onLibraryChanged }: Memor
           </div>
         )}
 
-        <div className="photo-grid">
+        <div
+          className="photo-grid photo-grid-zoomable"
+          data-density={zoom.densityTier}
+          style={zoom.gridStyle}
+        >
           {items.map((item, idx) => {
             const isCover = memory.cover_media_id === item.id;
             const isVideo = item.media_type === "video";
             const isLive = item.media_type === "photo" && Boolean(item.has_motion_video);
+            const allowHoverPlayback = zoom.densityTier !== "dense";
             return (
               <div
                 key={item.id}
+                data-zoom-anchor-id={item.id}
                 className="memory-media-card"
                 onMouseEnter={() => {
+                  if (!allowHoverPlayback) return;
                   if (isVideo) setHoveredVideoId(item.id);
                   if (isLive) setHoveredLiveId(item.id);
                 }}
                 onMouseMove={(e) => {
-                  if (isVideo) setHoverRatio(computeHoverRatio(e));
+                  if (isVideo && allowHoverPlayback) setHoverRatio(computeHoverRatio(e));
                 }}
                 onMouseLeave={() => {
                   if (hoveredVideoId === item.id) setHoveredVideoId(null);
@@ -396,7 +432,7 @@ export function MemoriesView({ albums, safeDeleteMode, onLibraryChanged }: Memor
                       <span>{item.file_name}</span>
                     </div>
                   )}
-                  {isVideo && (
+                  {isVideo && allowHoverPlayback && (
                     <VideoHoverPreview
                       item={item}
                       active={hoveredVideoId === item.id}
@@ -405,12 +441,14 @@ export function MemoriesView({ albums, safeDeleteMode, onLibraryChanged }: Memor
                   )}
                   {isLive && (
                     <>
-                      <LivePhotoHoverPreview
-                        item={item}
-                        active={hoveredLiveId === item.id}
-                      />
+                      {allowHoverPlayback && (
+                        <LivePhotoHoverPreview
+                          item={item}
+                          active={hoveredLiveId === item.id}
+                        />
+                      )}
                       <span
-                        className={`photo-tile-live-badge ${hoveredLiveId === item.id ? "playing" : ""}`}
+                        className={`tile-live-badge ${hoveredLiveId === item.id ? "playing" : ""}`}
                         title={
                           item.motion_type === "android_motion"
                             ? "Motion Photo — hover to preview"
@@ -462,6 +500,14 @@ export function MemoriesView({ albums, safeDeleteMode, onLibraryChanged }: Memor
             }}
           />
         )}
+        <GridZoomHud
+          visible={zoom.hudVisible}
+          effectiveCols={zoom.effectiveCols}
+          tierLabel={zoom.tierLabel}
+          densityTier={zoom.densityTier}
+          sliderValue={zoom.sliderValue}
+          sliderMax={zoom.sliderMax}
+        />
       </div>
     );
   }

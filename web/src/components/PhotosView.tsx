@@ -29,10 +29,12 @@ import type {
   SyncStatus,
   TimelineBucket,
 } from "../api/types";
+import { GridZoomControl, GridZoomHud } from "./GridZoomControl";
 import { LightboxModal } from "./LightboxModal";
 import { LivePhotoHoverPreview } from "./LivePhotoHoverPreview";
 import { SyncBar } from "./SyncBar";
 import { VideoHoverPreview, computeHoverRatio } from "./VideoHoverPreview";
+import { PHOTO_ZOOM_STOPS, useGridZoom } from "../hooks/useGridZoom";
 
 interface PhotosViewProps {
   sources: MediaSource[];
@@ -65,6 +67,21 @@ function formatDayHeading(isoUtc: string | null): string {
     month: "long",
     day: "numeric",
   });
+}
+
+function formatMonthHeading(isoUtc: string | null): string {
+  if (!isoUtc) return "Undated";
+  const d = new Date(isoUtc);
+  if (Number.isNaN(d.getTime())) return "Undated";
+  return d.toLocaleDateString(undefined, {
+    year: "numeric",
+    month: "long",
+  });
+}
+
+function formatYearHeading(isoUtc: string | null): string {
+  if (!isoUtc || isoUtc.length < 4) return "Undated";
+  return isoUtc.slice(0, 4);
 }
 
 function formatMonthLabel(yearMonth: string): string {
@@ -128,7 +145,21 @@ export function PhotosView({
   const [targetAlbumId, setTargetAlbumId] = useState<string>("");
   const [batchMessage, setBatchMessage] = useState<string | null>(null);
 
+  const galleryMainRef = useRef<HTMLDivElement | null>(null);
   const loadMoreRef = useRef<HTMLDivElement | null>(null);
+  const zoom = useGridZoom({
+    storageKey: "photolibrary.gridZoom.photos",
+    stops: PHOTO_ZOOM_STOPS,
+    defaultCols: 6,
+    minTilePx: 48,
+    enabled: lightboxIndex === null,
+    containerRef: galleryMainRef,
+  });
+  const targetBatchSize =
+    zoom.densityTier === "dense" ? 360 : zoom.densityTier === "compact" ? 240 : PAGE_SIZE;
+  const targetBatchSizeRef = useRef(targetBatchSize);
+  targetBatchSizeRef.current = targetBatchSize;
+
   const manualAlbums = useMemo(
     () => albums.filter((a) => a.album_type === "manual"),
     [albums],
@@ -157,7 +188,7 @@ export function PhotosView({
     try {
       const [page, nextBuckets] = await Promise.all([
         engineApi.listMedia({
-          limit: PAGE_SIZE,
+          limit: targetBatchSizeRef.current,
           offset: 0,
           source_id: sourceFilter || null,
           media_type: typeFilter || null,
@@ -209,7 +240,7 @@ export function PhotosView({
     setLoadingMore(true);
     try {
       const page = await engineApi.listMedia({
-        limit: PAGE_SIZE,
+        limit: targetBatchSizeRef.current,
         offset: items.length,
         source_id: sourceFilter || null,
         media_type: typeFilter || null,
@@ -253,11 +284,26 @@ export function PhotosView({
           void loadMore();
         }
       },
-      { rootMargin: "320px" },
+      { rootMargin: "520px" },
     );
     observer.observe(node);
     return () => observer.disconnect();
   }, [hasMore, loadMore]);
+
+  // Top up the viewport smoothly when zooming out into Compact/Ultra-Dense density
+  useEffect(() => {
+    if (!loading && !loadingMore && hasMore && items.length < targetBatchSize) {
+      void loadMore();
+    }
+  }, [hasMore, items.length, loadMore, loading, loadingMore, targetBatchSize]);
+
+  // Clear active hover previews immediately when entering Ultra-Dense mosaic
+  useEffect(() => {
+    if (zoom.densityTier === "dense") {
+      setHoveredVideoId(null);
+      setHoveredLiveId(null);
+    }
+  }, [zoom.densityTier]);
 
   const toggleSelect = (mediaId: string) => {
     setSelectedIds((prev) => {
@@ -321,7 +367,20 @@ export function PhotosView({
     const byKey = new Map<string, number>();
 
     items.forEach((item, flatIndex) => {
-      const dateKey = item.captured_at_utc ? item.captured_at_utc.slice(0, 10) : "undated";
+      let dateKey = "undated";
+      let label = "Undated";
+      if (item.captured_at_utc) {
+        if (zoom.groupMode === "year") {
+          dateKey = item.captured_at_utc.slice(0, 4);
+          label = formatYearHeading(item.captured_at_utc);
+        } else if (zoom.groupMode === "month") {
+          dateKey = item.captured_at_utc.slice(0, 7);
+          label = formatMonthHeading(item.captured_at_utc);
+        } else {
+          dateKey = item.captured_at_utc.slice(0, 10);
+          label = formatDayHeading(item.captured_at_utc);
+        }
+      }
       const existingIdx = byKey.get(dateKey);
       if (existingIdx !== undefined) {
         groups[existingIdx].entries.push({ item, flatIndex });
@@ -329,13 +388,13 @@ export function PhotosView({
         byKey.set(dateKey, groups.length);
         groups.push({
           dateKey,
-          label: formatDayHeading(item.captured_at_utc),
+          label,
           entries: [{ item, flatIndex }],
         });
       }
     });
     return groups;
-  }, [items]);
+  }, [items, zoom.groupMode]);
 
   const isSyncActive =
     sync.state === "running" || sync.state === "paused" || sync.state === "cancelling";
@@ -352,7 +411,7 @@ export function PhotosView({
 
   return (
     <div className="gallery-layout">
-      <div className="gallery-main">
+      <div className="gallery-main" ref={galleryMainRef}>
         {activePerson && (
           <div className="album-context-banner">
             <button type="button" className="btn btn-sm" onClick={onExitPerson}>
@@ -503,6 +562,18 @@ export function PhotosView({
             <CheckSquare size={14} aria-hidden="true" />
             {selectMode ? "Done" : "Select"}
           </button>
+
+          <GridZoomControl
+            effectiveCols={zoom.effectiveCols}
+            sliderValue={zoom.sliderValue}
+            sliderMax={zoom.sliderMax}
+            canZoomIn={zoom.canZoomIn}
+            canZoomOut={zoom.canZoomOut}
+            onZoomIn={() => zoom.zoomIn()}
+            onZoomOut={() => zoom.zoomOut()}
+            onSliderChange={zoom.setFromSlider}
+            onReset={zoom.resetZoom}
+          />
 
           <button
             type="button"
@@ -669,25 +740,31 @@ export function PhotosView({
             )}
           </div>
         ) : (
-          <div className="timeline-sections">
+          <div className="timeline-sections" data-density={zoom.densityTier}>
             {groupedSections.map((section) => (
               <section key={section.dateKey} className="timeline-section">
                 <div className="timeline-date-header">
                   <h2>{section.label}</h2>
                   <span>{section.entries.length}</span>
                 </div>
-                <div className="photo-grid">
+                <div
+                  className="photo-grid photo-grid-zoomable"
+                  data-density={zoom.densityTier}
+                  style={zoom.gridStyle}
+                >
                   {section.entries.map(({ item, flatIndex }) => {
                     const isOffline =
                       item.availability === "offline" || item.source_status === "offline";
                     const isSelected = selectedIds.has(item.id);
+                    const allowHoverPlayback = !selectMode && zoom.densityTier !== "dense";
                     return (
                       <button
                         key={item.id}
                         type="button"
+                        data-zoom-anchor-id={item.id}
                         className={`photo-tile ${isSelected ? "selected" : ""}`}
                         onMouseEnter={() => {
-                          if (selectMode) return;
+                          if (!allowHoverPlayback) return;
                           if (item.media_type === "video") {
                             setHoveredVideoId(item.id);
                           } else if (item.has_motion_video) {
@@ -695,7 +772,7 @@ export function PhotosView({
                           }
                         }}
                         onMouseMove={(e) => {
-                          if (item.media_type === "video" && !selectMode) {
+                          if (item.media_type === "video" && allowHoverPlayback) {
                             setHoverRatio(computeHoverRatio(e));
                           }
                         }}
@@ -739,7 +816,7 @@ export function PhotosView({
                           </div>
                         )}
 
-                        {item.media_type === "video" && !selectMode && (
+                        {item.media_type === "video" && allowHoverPlayback && (
                           <VideoHoverPreview
                             item={item}
                             active={hoveredVideoId === item.id}
@@ -747,12 +824,14 @@ export function PhotosView({
                           />
                         )}
 
-                        {item.media_type === "photo" && item.has_motion_video && !selectMode && (
-                          <LivePhotoHoverPreview
-                            item={item}
-                            active={hoveredLiveId === item.id}
-                          />
-                        )}
+                        {item.media_type === "photo" &&
+                          item.has_motion_video &&
+                          allowHoverPlayback && (
+                            <LivePhotoHoverPreview
+                              item={item}
+                              active={hoveredLiveId === item.id}
+                            />
+                          )}
 
                         {selectMode && (
                           <span className={`tile-select-check ${isSelected ? "checked" : ""}`}>
@@ -769,7 +848,9 @@ export function PhotosView({
                         {item.media_type === "video" && (
                           <span className="tile-video-badge">
                             <Play size={11} fill="currentColor" aria-hidden="true" />
-                            {formatDurationShort(item.duration_ms) || "VIDEO"}
+                            <span className="tile-video-duration">
+                              {formatDurationShort(item.duration_ms) || "VIDEO"}
+                            </span>
                           </span>
                         )}
 
@@ -865,6 +946,16 @@ export function PhotosView({
           }}
         />
       )}
+
+      <GridZoomHud
+        visible={zoom.hudVisible}
+        effectiveCols={zoom.effectiveCols}
+        tierLabel={zoom.tierLabel}
+        densityTier={zoom.densityTier}
+        groupMode={zoom.groupMode}
+        sliderValue={zoom.sliderValue}
+        sliderMax={zoom.sliderMax}
+      />
     </div>
   );
 }
