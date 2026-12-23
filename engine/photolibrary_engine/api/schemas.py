@@ -551,3 +551,102 @@ class MemoryGenerateResponse(BaseModel):
     updated: int
     skipped_dismissed: int
     total_active: int
+
+
+# --- Milestone 6: Backups, Portable Export & Maintenance Center ---
+
+
+class BackupSnapshotResponse(BaseModel):
+    filename: str
+    path: str
+    size_bytes: int
+    sha256: str | None = None
+    created_at: str
+    reason: str
+    media_count: int | None = None
+    albums_count: int | None = None
+    people_count: int | None = None
+
+
+class BackupCreateRequest(BaseModel):
+    reason: str = Field(default="manual", max_length=24)
+
+
+class BackupRestoreRequest(BaseModel):
+    filename: str = Field(min_length=1)
+    confirm: bool = Field(description="Must be explicitly true to restore a backup snapshot.")
+
+
+class BackupRestoreResponse(BaseModel):
+    restored_from: str
+    safety_backup: str
+    schema_version: int
+    media_count: int
+    albums_count: int
+    people_count: int
+
+
+class CurationImportResponse(BaseModel):
+    media_updated: int
+    albums_imported: int
+    album_links_added: int
+    memories_updated: int
+
+
+class ModelArtifactStatusResponse(BaseModel):
+    name: str
+    relpath: str
+    present: bool
+    size_bytes: int
+    sha256_prefix: str | None = None
+
+
+class StorageBreakdownResponse(BaseModel):
+    database_bytes: int
+    backups_bytes: int
+    thumbnails_bytes: int
+    video_previews_bytes: int
+    face_crops_bytes: int
+    vectors_bytes: int
+    models_bytes: int
+    quarantine_bytes: int
+    logs_bytes: int
+
+
+class HealthReportResponse(BaseModel):
+    checked_at: str
+    integrity_ok: bool
+    integrity_messages: list[str]
+    foreign_key_violations: int
+    missing_catalog_count: int
+    trashed_catalog_count: int
+    pending_thumbnails_count: int
+    orphan_cache_files: int
+    orphan_cache_bytes: int
+    storage: StorageBreakdownResponse
+    models: list[ModelArtifactStatusResponse]
+
+
+class CacheCleanupResponse(BaseModel):
+    removed_files: int
+    quarantine_removed: int
+    reclaimed_bytes: int
+
+
+class PurgeMissingResponse(BaseModel):
+    purged_items: int
+
+
+class ResetVectorsRequest(BaseModel):
+    confirm: bool = False
+
+
+class ResetVectorsResponse(BaseModel):
+    cleared_photo_vectors: int
+    cleared_video_keyframes: int
+
+
+class OptimizeDbResponse(BaseModel):
+    before_bytes: int
+    after_bytes: int
+    saved_bytes: int

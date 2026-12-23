@@ -27,6 +27,7 @@ from ..db import CatalogRepository, DatabaseManager, run_migrations
 from ..events import EventHub
 from ..jobs import AiJobManager, SyncManager
 from ..logging_setup import configure_logging
+from ..maintenance import maybe_create_daily_backup
 from .routes import router
 
 
@@ -145,6 +146,25 @@ def create_app(
 
         heartbeat_task = asyncio.create_task(_heartbeat_loop())
 
+        # Trigger lightweight non-blocking daily backup check if catalog is populated
+        async def _auto_daily_backup() -> None:
+            try:
+                snap = await asyncio.to_thread(
+                    maybe_create_daily_backup,
+                    db_manager,
+                    config.backups_dir,
+                )
+                if snap is not None:
+                    logger.info(
+                        "Automatic daily backup created: %s (%d bytes)",
+                        snap.filename,
+                        snap.size_bytes,
+                    )
+            except Exception as exc:
+                logger.warning("Automatic daily backup skipped: %s", exc)
+
+        backup_task = asyncio.create_task(_auto_daily_backup())
+
         if on_ready is not None:
             on_ready()
 
@@ -153,10 +173,12 @@ def create_app(
         finally:
             stop_heartbeat.set()
             heartbeat_task.cancel()
-            try:
-                await heartbeat_task
-            except asyncio.CancelledError:
-                pass
+            backup_task.cancel()
+            for task in (heartbeat_task, backup_task):
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
             await ai_manager.shutdown()
             await sync_manager.shutdown()
             db_manager.checkpoint_and_close()

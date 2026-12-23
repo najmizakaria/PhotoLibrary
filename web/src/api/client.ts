@@ -4,6 +4,10 @@ import type {
   AiOverview,
   Album,
   AlbumType,
+  BackupRestoreResult,
+  BackupSnapshot,
+  CacheCleanupResult,
+  CurationImportResult,
   DuplicateGroup,
   DuplicateMatchType,
   DuplicateScanResult,
@@ -15,6 +19,7 @@ import type {
   ImportExecuteResult,
   ImportPreview,
   LibraryFacets,
+  MaintenanceHealthReport,
   MediaDetail,
   MediaListResponse,
   MediaPatch,
@@ -24,6 +29,7 @@ import type {
   MemoryGenerateResult,
   MemoryItem,
   MemoryType,
+  OptimizeDbResult,
   Person,
   SmartAlbumFilter,
   SourceType,
@@ -488,6 +494,65 @@ export const engineApi = {
       `/api/v1/memories/${encodeURIComponent(memoryId)}/items/${encodeURIComponent(mediaId)}`,
       { method: "DELETE" },
     );
+  },
+
+  // --- Backups, Portable Export & Maintenance Center (Milestone 6) ---
+
+  getHealthReport(): Promise<MaintenanceHealthReport> {
+    return requestJson<MaintenanceHealthReport>("/api/v1/maintenance/health-report");
+  },
+
+  listBackups(): Promise<BackupSnapshot[]> {
+    return requestJson<BackupSnapshot[]>("/api/v1/maintenance/backups");
+  },
+
+  createBackup(reason = "manual"): Promise<BackupSnapshot> {
+    return requestJson<BackupSnapshot>("/api/v1/maintenance/backups", {
+      method: "POST",
+      body: JSON.stringify({ reason }),
+    });
+  },
+
+  restoreBackup(filename: string): Promise<BackupRestoreResult> {
+    return requestJson<BackupRestoreResult>("/api/v1/maintenance/backups/restore", {
+      method: "POST",
+      body: JSON.stringify({ filename, confirm: true }),
+    });
+  },
+
+  importCurationJson(payload: Record<string, unknown>): Promise<CurationImportResult> {
+    return requestJson<CurationImportResult>("/api/v1/maintenance/import-curation", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  cleanupOrphanCache(): Promise<CacheCleanupResult> {
+    return requestJson<CacheCleanupResult>("/api/v1/maintenance/cleanup-cache", {
+      method: "POST",
+    });
+  },
+
+  purgeMissingCatalog(): Promise<{ purged_items: number }> {
+    return requestJson<{ purged_items: number }>("/api/v1/maintenance/purge-missing", {
+      method: "POST",
+    });
+  },
+
+  resetVectorIndexes(): Promise<{
+    cleared_photo_vectors: number;
+    cleared_video_keyframes: number;
+  }> {
+    return requestJson("/api/v1/maintenance/rebuild-vectors", {
+      method: "POST",
+      body: JSON.stringify({ confirm: true }),
+    });
+  },
+
+  optimizeDatabase(): Promise<OptimizeDbResult> {
+    return requestJson<OptimizeDbResult>("/api/v1/maintenance/optimize-db", {
+      method: "POST",
+    });
   },
 
   pickFolder(): Promise<FolderPickResult> {

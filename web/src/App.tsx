@@ -637,6 +637,7 @@ export function App() {
                 busy={busy}
                 feedback={feedback}
                 onUpdate={handleUpdateSettings}
+                onLibraryChanged={() => void loadAll()}
               />
             )}
           </>

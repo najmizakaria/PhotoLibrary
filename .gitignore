@@ -11,7 +11,9 @@ Logs/
 *.db-shm
 *.usearch
 *.enc
+*.dpapi
 *.zst
+dist-release/
 
 # --- Python Engine ---
 engine/.venv/

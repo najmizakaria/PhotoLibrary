@@ -408,3 +408,77 @@ export interface MemoryGenerateResult {
   skipped_dismissed: number;
   total_active: number;
 }
+
+export interface BackupSnapshot {
+  filename: string;
+  path: string;
+  size_bytes: number;
+  sha256: string | null;
+  created_at: string;
+  reason: string;
+  media_count: number | null;
+  albums_count: number | null;
+  people_count: number | null;
+}
+
+export interface BackupRestoreResult {
+  restored_from: string;
+  safety_backup: string;
+  schema_version: number;
+  media_count: number;
+  albums_count: number;
+  people_count: number;
+}
+
+export interface CurationImportResult {
+  media_updated: number;
+  albums_imported: number;
+  album_links_added: number;
+  memories_updated: number;
+}
+
+export interface ModelArtifactStatus {
+  name: string;
+  relpath: string;
+  present: boolean;
+  size_bytes: number;
+  sha256_prefix: string | null;
+}
+
+export interface StorageBreakdown {
+  database_bytes: number;
+  backups_bytes: number;
+  thumbnails_bytes: number;
+  video_previews_bytes: number;
+  face_crops_bytes: number;
+  vectors_bytes: number;
+  models_bytes: number;
+  quarantine_bytes: number;
+  logs_bytes: number;
+}
+
+export interface MaintenanceHealthReport {
+  checked_at: string;
+  integrity_ok: boolean;
+  integrity_messages: string[];
+  foreign_key_violations: number;
+  missing_catalog_count: number;
+  trashed_catalog_count: number;
+  pending_thumbnails_count: number;
+  orphan_cache_files: number;
+  orphan_cache_bytes: number;
+  storage: StorageBreakdown;
+  models: ModelArtifactStatus[];
+}
+
+export interface CacheCleanupResult {
+  removed_files: number;
+  quarantine_removed: number;
+  reclaimed_bytes: number;
+}
+
+export interface OptimizeDbResult {
+  before_bytes: number;
+  after_bytes: number;
+  saved_bytes: number;
+}

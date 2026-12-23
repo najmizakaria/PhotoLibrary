@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Callable
 
-CURRENT_SCHEMA_VERSION = 3
+CURRENT_SCHEMA_VERSION = 4
 
 MIGRATION_V1_SQL = """
 -- 1. Registered media sources (managed folders & linked external drives)
@@ -295,6 +295,14 @@ CREATE INDEX IF NOT EXISTS idx_video_keyframes_vector
 """
 
 
+MIGRATION_V4_SQL = """
+-- Milestone 6: partial covering index for zero-sort O(log N) timeline pagination at 50k-200k scale
+CREATE INDEX IF NOT EXISTS idx_media_active_timeline
+    ON media_items (is_hidden, captured_at_utc DESC, id DESC)
+    WHERE availability IN ('available', 'offline');
+"""
+
+
 def _apply_v1(conn: sqlite3.Connection) -> None:
     for statement in _split_sql_statements(MIGRATION_V1_SQL):
         conn.execute(statement)
@@ -307,6 +315,11 @@ def _apply_v2(conn: sqlite3.Connection) -> None:
 
 def _apply_v3(conn: sqlite3.Connection) -> None:
     for statement in _split_sql_statements(MIGRATION_V3_SQL):
+        conn.execute(statement)
+
+
+def _apply_v4(conn: sqlite3.Connection) -> None:
+    for statement in _split_sql_statements(MIGRATION_V4_SQL):
         conn.execute(statement)
 
 
@@ -334,6 +347,7 @@ MIGRATIONS: list[tuple[int, Callable[[sqlite3.Connection], None]]] = [
     (1, _apply_v1),
     (2, _apply_v2),
     (3, _apply_v3),
+    (4, _apply_v4),
 ]
 
 

@@ -37,7 +37,8 @@ export function OverviewView({
         <div>
           <h1 className="page-title">Library Overview</h1>
           <p className="page-subtitle">
-            Milestone 1 active — multi-source fast sync, sharded WebP cache, and unified timeline.
+            Local-first multi-source gallery, hybrid AI search, privacy-first People, Memories,
+            video intelligence, and automated backups.
           </p>
         </div>
         <div style={{ display: "flex", gap: 10 }}>

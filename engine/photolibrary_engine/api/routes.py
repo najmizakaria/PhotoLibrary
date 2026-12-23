@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request, WebSocket, WebSocketDisconnect, status
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 
 from .. import __version__
 from ..ai.face_clustering import cluster_faces
@@ -26,6 +26,18 @@ from ..db.repository import (
     MemoryRecord,
     PersonRecord,
     SourceRecord,
+)
+from ..maintenance import (
+    cleanup_orphan_cache,
+    create_online_backup,
+    export_curation_json,
+    import_curation_json,
+    list_backups,
+    optimize_database,
+    purge_missing_catalog_entries,
+    reset_vector_indexes,
+    restore_backup,
+    run_health_report,
 )
 from ..media import detect_optional_media_tools, generate_thumbnails
 from ..media.memories import generate_memories
@@ -43,7 +55,13 @@ from .schemas import (
     AlbumItemsRequest,
     AlbumPatchRequest,
     AlbumResponse,
+    BackupCreateRequest,
+    BackupRestoreRequest,
+    BackupRestoreResponse,
+    BackupSnapshotResponse,
+    CacheCleanupResponse,
     CatalogSummaryResponse,
+    CurationImportResponse,
     DeleteOriginalRequest,
     DeleteOriginalResponse,
     DetachFacesRequest,
@@ -55,6 +73,7 @@ from .schemas import (
     FaceDetectionResponse,
     FacetCountResponse,
     FolderPickResponse,
+    HealthReportResponse,
     HealthResponse,
     HybridSearchHitResponse,
     HybridSearchRequest,
@@ -77,14 +96,18 @@ from .schemas import (
     MemoryPatchRequest,
     MemoryResponse,
     MemoryTypeLiteral,
+    OptimizeDbResponse,
     ParsedChipResponse,
     PeopleMergeRequest,
     PersonPatchRequest,
     PersonResponse,
     PurgeBiometricsRequest,
     PurgeBiometricsResponse,
+    PurgeMissingResponse,
     ReclusterRequest,
     ReclusterResponse,
+    ResetVectorsRequest,
+    ResetVectorsResponse,
     SettingsPatchRequest,
     ShutdownResponse,
     SourceCreateRequest,
@@ -1284,6 +1307,211 @@ async def remove_memory_item(memory_id: str, media_id: str, request: Request) ->
     await request.app.state.event_hub.publish(
         "memory.item_removed", {"memory_id": memory_id, "media_id": media_id}
     )
+
+
+# --- Milestone 6: Automated Backups, Portable Export & Maintenance Center ---
+
+
+@router.get(
+    "/maintenance/health-report",
+    response_model=HealthReportResponse,
+    dependencies=[SessionAuth],
+)
+async def get_maintenance_health_report(request: Request) -> HealthReportResponse:
+    report = await asyncio.to_thread(
+        run_health_report,
+        request.app.state.db,
+        request.app.state.config,
+    )
+    return HealthReportResponse.model_validate(report)
+
+
+@router.get(
+    "/maintenance/backups",
+    response_model=list[BackupSnapshotResponse],
+    dependencies=[SessionAuth],
+)
+def get_backups_list(request: Request) -> list[BackupSnapshotResponse]:
+    snaps = list_backups(request.app.state.config.backups_dir)
+    return [
+        BackupSnapshotResponse(
+            filename=s.filename,
+            path=s.path,
+            size_bytes=s.size_bytes,
+            sha256=s.sha256,
+            created_at=s.created_at,
+            reason=s.reason,
+            media_count=s.media_count,
+            albums_count=s.albums_count,
+            people_count=s.people_count,
+        )
+        for s in snaps
+    ]
+
+
+@router.post(
+    "/maintenance/backups",
+    response_model=BackupSnapshotResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[SessionAuth],
+)
+async def create_backup_snapshot(
+    request: Request,
+    payload: BackupCreateRequest | None = None,
+) -> BackupSnapshotResponse:
+    reason = payload.reason if payload is not None else "manual"
+    snap = await asyncio.to_thread(
+        create_online_backup,
+        request.app.state.db,
+        request.app.state.config.backups_dir,
+        reason=reason,
+    )
+    resp = BackupSnapshotResponse(
+        filename=snap.filename,
+        path=snap.path,
+        size_bytes=snap.size_bytes,
+        sha256=snap.sha256,
+        created_at=snap.created_at,
+        reason=snap.reason,
+        media_count=snap.media_count,
+        albums_count=snap.albums_count,
+        people_count=snap.people_count,
+    )
+    await request.app.state.event_hub.publish("backup.created", resp.model_dump(mode="json"))
+    return resp
+
+
+@router.post(
+    "/maintenance/backups/restore",
+    response_model=BackupRestoreResponse,
+    dependencies=[SessionAuth],
+)
+async def restore_backup_snapshot(
+    payload: BackupRestoreRequest,
+    request: Request,
+) -> BackupRestoreResponse:
+    if not payload.confirm:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Explicit confirmation (confirm=true) is required to restore a backup.",
+        )
+    if request.app.state.ai_manager.is_active:
+        await request.app.state.ai_manager.cancel()
+    if request.app.state.sync_manager.is_active:
+        await request.app.state.sync_manager.cancel()
+
+    try:
+        result = await asyncio.to_thread(
+            restore_backup,
+            request.app.state.db,
+            request.app.state.config.backups_dir,
+            payload.filename,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    await request.app.state.event_hub.publish("backup.restored", result)
+    return BackupRestoreResponse.model_validate(result)
+
+
+@router.get("/maintenance/export-curation", dependencies=[SessionAuth])
+async def export_curation_route(request: Request) -> JSONResponse:
+    data = await asyncio.to_thread(
+        export_curation_json,
+        request.app.state.db,
+        request.app.state.settings,
+    )
+    stamp = time.strftime("%Y%m%d")
+    return JSONResponse(
+        content=data,
+        headers={
+            "Content-Disposition": f'attachment; filename="photolibrary-curation-{stamp}.json"'
+        },
+    )
+
+
+@router.post(
+    "/maintenance/import-curation",
+    response_model=CurationImportResponse,
+    dependencies=[SessionAuth],
+)
+async def import_curation_route(request: Request) -> CurationImportResponse:
+    try:
+        payload = await request.json()
+        if not isinstance(payload, dict):
+            raise ValueError("Curation payload must be a JSON object.")
+        counts = await asyncio.to_thread(import_curation_json, request.app.state.db, payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    await request.app.state.event_hub.publish("curation.imported", counts)
+    return CurationImportResponse(**counts)
+
+
+@router.post(
+    "/maintenance/cleanup-cache",
+    response_model=CacheCleanupResponse,
+    dependencies=[SessionAuth],
+)
+async def cleanup_cache_route(request: Request) -> CacheCleanupResponse:
+    counts = await asyncio.to_thread(
+        cleanup_orphan_cache,
+        request.app.state.db,
+        request.app.state.config,
+    )
+    return CacheCleanupResponse(**counts)
+
+
+@router.post(
+    "/maintenance/purge-missing",
+    response_model=PurgeMissingResponse,
+    dependencies=[SessionAuth],
+)
+async def purge_missing_route(request: Request) -> PurgeMissingResponse:
+    counts = await asyncio.to_thread(
+        purge_missing_catalog_entries,
+        request.app.state.db,
+        request.app.state.vector_store,
+        request.app.state.video_vector_store,
+    )
+    return PurgeMissingResponse(**counts)
+
+
+@router.post(
+    "/maintenance/rebuild-vectors",
+    response_model=ResetVectorsResponse,
+    dependencies=[SessionAuth],
+)
+async def reset_vectors_route(
+    payload: ResetVectorsRequest,
+    request: Request,
+) -> ResetVectorsResponse:
+    if not payload.confirm:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Explicit confirmation (confirm=true) is required to reset vector indexes.",
+        )
+    if request.app.state.ai_manager.is_active:
+        await request.app.state.ai_manager.cancel()
+    counts = await asyncio.to_thread(
+        reset_vector_indexes,
+        request.app.state.db,
+        request.app.state.vector_store,
+        request.app.state.video_vector_store,
+    )
+    return ResetVectorsResponse(**counts)
+
+
+@router.post(
+    "/maintenance/optimize-db",
+    response_model=OptimizeDbResponse,
+    dependencies=[SessionAuth],
+)
+async def optimize_db_route(request: Request) -> OptimizeDbResponse:
+    counts = await asyncio.to_thread(optimize_database, request.app.state.db)
+    return OptimizeDbResponse(**counts)
 
 
 # --- System Helpers ---
