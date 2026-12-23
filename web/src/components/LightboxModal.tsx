@@ -27,15 +27,41 @@ import {
 } from "../api/client";
 import type { Album, MediaDetail, MediaItem, SafeDeleteMode } from "../api/types";
 
+export type LightboxMediaChange =
+  | { kind: "deleted"; mediaId: string }
+  | { kind: "updated"; media: MediaDetail }
+  | { kind: "album_changed"; mediaId: string; albumId: string; removed: boolean };
+
+/** Scrolls a tile into view ONLY if it drifted outside the visible scroll viewport. */
+export function revealTileIfOffscreen(
+  container: HTMLElement | null,
+  mediaId: string | undefined,
+): void {
+  if (!container || !mediaId) return;
+  const safeId =
+    typeof CSS !== "undefined" && typeof CSS.escape === "function"
+      ? CSS.escape(mediaId)
+      : mediaId.replace(/["\\]/g, "\\$&");
+  const tile = container.querySelector<HTMLElement>(`[data-zoom-anchor-id="${safeId}"]`);
+  if (!tile) return;
+  const scroller = container.closest(".main-content") as HTMLElement | null;
+  const rect = tile.getBoundingClientRect();
+  const topBound = scroller ? scroller.getBoundingClientRect().top + 56 : 56;
+  const bottomBound = scroller ? scroller.getBoundingClientRect().bottom - 20 : window.innerHeight - 20;
+  if (rect.top < topBound || rect.bottom > bottomBound) {
+    tile.scrollIntoView({ block: "center" });
+  }
+}
+
 interface LightboxModalProps {
   items: MediaItem[];
   index: number;
   albums: Album[];
   safeDeleteMode: SafeDeleteMode;
   initialTimestampMs?: number | null;
-  onClose: () => void;
+  onClose: (lastViewedMediaId?: string) => void;
   onNavigate: (nextIndex: number) => void;
-  onMediaChanged: () => void;
+  onMediaChanged: (change: LightboxMediaChange) => void;
 }
 
 function formatBytes(bytes: number): string {
@@ -104,6 +130,26 @@ export function LightboxModal({
   const [confirmTrash, setConfirmTrash] = useState(false);
   const [saving, setSaving] = useState(false);
   const [drawerMsg, setDrawerMsg] = useState<string | null>(null);
+  const [actionToast, setActionToast] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const showToast = (msg: string) => {
+    setActionToast(msg);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setActionToast(null);
+    }, 2400);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
 
   // Editable non-destructive metadata draft
   const [captionDraft, setCaptionDraft] = useState("");
@@ -155,7 +201,7 @@ export function LightboxModal({
         is_favorite: !isFavorite,
       });
       setDetail(next);
-      onMediaChanged();
+      onMediaChanged({ kind: "updated", media: next });
     } finally {
       setSaving(false);
     }
@@ -168,8 +214,8 @@ export function LightboxModal({
         is_hidden: !isHidden,
       });
       setDetail(next);
-      setDrawerMsg(next.is_hidden ? "Item hidden from main timeline." : "Item restored to timeline.");
-      onMediaChanged();
+      showToast(next.is_hidden ? "Hidden from timeline" : "Restored to timeline");
+      onMediaChanged({ kind: "updated", media: next });
     } finally {
       setSaving(false);
     }
@@ -195,7 +241,7 @@ export function LightboxModal({
       setDetail(next);
       setEditing(false);
       setDrawerMsg("Saved to local catalog (original file untouched).");
-      onMediaChanged();
+      onMediaChanged({ kind: "updated", media: next });
     } catch (err) {
       setDrawerMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -214,7 +260,7 @@ export function LightboxModal({
         await engineApi.addItemsToAlbum(albumId, [item.id]);
       }
       await loadDetail(item.id);
-      onMediaChanged();
+      onMediaChanged({ kind: "album_changed", mediaId: item.id, albumId, removed: member });
     } finally {
       setSaving(false);
     }
@@ -222,10 +268,17 @@ export function LightboxModal({
 
   const handleSafeDelete = async () => {
     setSaving(true);
+    const deletedId = item.id;
+    const deletedName = item.file_name;
     try {
-      await engineApi.deleteOriginal(item.id);
-      onMediaChanged();
-      onClose();
+      await engineApi.deleteOriginal(deletedId);
+      setConfirmTrash(false);
+      showToast(
+        `Moved "${deletedName}" to ${
+          safeDeleteMode === "quarantine" ? "Quarantine" : "Recycle Bin"
+        }`,
+      );
+      onMediaChanged({ kind: "deleted", mediaId: deletedId });
     } catch (err) {
       setDrawerMsg(err instanceof Error ? err.message : String(err));
       setConfirmTrash(false);
@@ -243,7 +296,7 @@ export function LightboxModal({
         if (editing) {
           setEditing(false);
         } else {
-          onClose();
+          onClose(item.id);
         }
       } else if (inInput) {
         return;
@@ -374,7 +427,7 @@ export function LightboxModal({
           <button
             type="button"
             className="lightbox-icon-btn"
-            onClick={onClose}
+            onClick={() => onClose(item.id)}
             aria-label="Close viewer"
             title="Close (Esc)"
           >
@@ -385,6 +438,11 @@ export function LightboxModal({
 
       <div className="lightbox-body">
         <div className={`lightbox-stage ${zoomed ? "zoomed" : ""}`}>
+          {actionToast && (
+            <div className="lightbox-action-toast" role="status" aria-live="polite">
+              {actionToast}
+            </div>
+          )}
           {hasPrev && (
             <button
               type="button"

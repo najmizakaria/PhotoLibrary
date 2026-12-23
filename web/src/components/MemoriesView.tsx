@@ -25,7 +25,11 @@ import type {
   SafeDeleteMode,
 } from "../api/types";
 import { GridZoomControl, GridZoomHud } from "./GridZoomControl";
-import { LightboxModal } from "./LightboxModal";
+import {
+  LightboxModal,
+  revealTileIfOffscreen,
+  type LightboxMediaChange,
+} from "./LightboxModal";
 import { LivePhotoHoverPreview } from "./LivePhotoHoverPreview";
 import { VideoHoverPreview, computeHoverRatio } from "./VideoHoverPreview";
 import { PHOTO_ZOOM_STOPS, useGridZoom } from "../hooks/useGridZoom";
@@ -495,11 +499,61 @@ export function MemoriesView({ albums, safeDeleteMode, onLibraryChanged }: Memor
             index={lightboxIndex}
             albums={albums}
             safeDeleteMode={safeDeleteMode}
-            onClose={() => setLightboxIndex(null)}
+            onClose={(lastViewedId) => {
+              setLightboxIndex(null);
+              window.requestAnimationFrame(() =>
+                revealTileIfOffscreen(detailContainerRef.current, lastViewedId),
+              );
+            }}
             onNavigate={(nextIdx) => setLightboxIndex(nextIdx)}
-            onMediaChanged={() => {
+            onMediaChanged={(change: LightboxMediaChange) => {
               onLibraryChanged();
-              void openMemory(memory.id);
+              if (change.kind === "deleted") {
+                const nextItems = items.filter((it) => it.id !== change.mediaId);
+                setActiveDetail({
+                  memory: { ...memory, item_count: nextItems.length },
+                  items: nextItems,
+                });
+                setLightboxIndex((cur) =>
+                  cur === null || nextItems.length === 0
+                    ? null
+                    : Math.min(cur, nextItems.length - 1),
+                );
+                return;
+              }
+              if (change.kind === "updated") {
+                const u = change.media;
+                if (u.is_hidden) {
+                  const nextItems = items.filter((it) => it.id !== u.id);
+                  setActiveDetail({
+                    memory: { ...memory, item_count: nextItems.length },
+                    items: nextItems,
+                  });
+                  setLightboxIndex((cur) =>
+                    cur === null || nextItems.length === 0
+                      ? null
+                      : Math.min(cur, nextItems.length - 1),
+                  );
+                  return;
+                }
+                setActiveDetail({
+                  memory,
+                  items: items.map((it) =>
+                    it.id === u.id
+                      ? {
+                          ...it,
+                          is_favorite: u.is_favorite,
+                          is_hidden: u.is_hidden,
+                          captured_at_utc: u.captured_at_utc,
+                          date_source: u.date_source,
+                          geo_city: u.geo_city,
+                          geo_state: u.geo_state,
+                          geo_country: u.geo_country,
+                        }
+                      : it,
+                  ),
+                });
+              }
             }}
           />
         )}

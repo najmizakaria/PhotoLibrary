@@ -2591,6 +2591,28 @@ select:focus-visible {
   letter-spacing: 0.06em;
 }
 
+.lightbox-action-toast {
+  position: absolute;
+  top: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 12;
+  padding: 7px 14px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.88);
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  backdrop-filter: blur(8px);
+  color: #f8fafc;
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  max-width: min(520px, calc(100% - 32px));
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+}
+
 /* Adaptive Grid Zoom (Ctrl + Scroll / Pinch / Slider) */
 .grid-zoom-control {
   display: inline-flex;

@@ -23,7 +23,11 @@ import type {
   SafeDeleteMode,
 } from "../api/types";
 import { GridZoomControl, GridZoomHud } from "./GridZoomControl";
-import { LightboxModal } from "./LightboxModal";
+import {
+  LightboxModal,
+  revealTileIfOffscreen,
+  type LightboxMediaChange,
+} from "./LightboxModal";
 import { LivePhotoHoverPreview } from "./LivePhotoHoverPreview";
 import { VideoHoverPreview, computeHoverRatio } from "./VideoHoverPreview";
 import { PHOTO_ZOOM_STOPS, useGridZoom } from "../hooks/useGridZoom";
@@ -578,11 +582,69 @@ export function SearchView({
           albums={albums}
           safeDeleteMode={safeDeleteMode}
           initialTimestampMs={result.hits[lightboxIndex]?.matched_timestamp_ms ?? null}
-          onClose={() => setLightboxIndex(null)}
+          onClose={(lastViewedId) => {
+            setLightboxIndex(null);
+            window.requestAnimationFrame(() =>
+              revealTileIfOffscreen(resultsWrapRef.current, lastViewedId),
+            );
+          }}
           onNavigate={(nextIdx) => setLightboxIndex(nextIdx)}
-          onMediaChanged={() => {
+          onMediaChanged={(change: LightboxMediaChange) => {
             onLibraryChanged();
-            void runSearch(activeQuery, disabledKinds);
+            if (!result) return;
+            if (change.kind === "deleted") {
+              const nextHits = result.hits.filter((h) => h.media.id !== change.mediaId);
+              const removedCount = result.hits.length - nextHits.length;
+              setResult({
+                ...result,
+                hits: nextHits,
+                total: Math.max(0, result.total - removedCount),
+              });
+              setLightboxIndex((cur) =>
+                cur === null || nextHits.length === 0
+                  ? null
+                  : Math.min(cur, nextHits.length - 1),
+              );
+              return;
+            }
+            if (change.kind === "updated") {
+              const u = change.media;
+              if (u.is_hidden) {
+                const nextHits = result.hits.filter((h) => h.media.id !== u.id);
+                const removedCount = result.hits.length - nextHits.length;
+                setResult({
+                  ...result,
+                  hits: nextHits,
+                  total: Math.max(0, result.total - removedCount),
+                });
+                setLightboxIndex((cur) =>
+                  cur === null || nextHits.length === 0
+                    ? null
+                    : Math.min(cur, nextHits.length - 1),
+                );
+                return;
+              }
+              setResult({
+                ...result,
+                hits: result.hits.map((h) =>
+                  h.media.id === u.id
+                    ? {
+                        ...h,
+                        media: {
+                          ...h.media,
+                          is_favorite: u.is_favorite,
+                          is_hidden: u.is_hidden,
+                          captured_at_utc: u.captured_at_utc,
+                          date_source: u.date_source,
+                          geo_city: u.geo_city,
+                          geo_state: u.geo_state,
+                          geo_country: u.geo_country,
+                        },
+                      }
+                    : h,
+                ),
+              });
+            }
           }}
         />
       )}

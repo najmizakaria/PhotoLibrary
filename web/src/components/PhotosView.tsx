@@ -30,7 +30,11 @@ import type {
   TimelineBucket,
 } from "../api/types";
 import { GridZoomControl, GridZoomHud } from "./GridZoomControl";
-import { LightboxModal } from "./LightboxModal";
+import {
+  LightboxModal,
+  revealTileIfOffscreen,
+  type LightboxMediaChange,
+} from "./LightboxModal";
 import { LivePhotoHoverPreview } from "./LivePhotoHoverPreview";
 import { SyncBar } from "./SyncBar";
 import { VideoHoverPreview, computeHoverRatio } from "./VideoHoverPreview";
@@ -305,6 +309,103 @@ export function PhotosView({
     }
   }, [zoom.densityTier]);
 
+  // Prefetch next page quietly while navigating/deleting near the end inside the Lightbox
+  useEffect(() => {
+    if (
+      lightboxIndex !== null &&
+      hasMore &&
+      !loadingMore &&
+      items.length - lightboxIndex <= 12
+    ) {
+      void loadMore();
+    }
+  }, [hasMore, items.length, lightboxIndex, loadMore, loadingMore]);
+
+  const refreshBucketsQuietly = useCallback(async () => {
+    try {
+      const nextBuckets = await engineApi.listMediaBuckets({
+        source_id: sourceFilter || null,
+        media_type: typeFilter || null,
+        favorites_only: favoritesOnly,
+        geo_state: stateFilter || null,
+      });
+      setBuckets(nextBuckets);
+    } catch {
+      // Ignore transient bucket refresh error
+    }
+  }, [favoritesOnly, sourceFilter, stateFilter, typeFilter]);
+
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+
+  const removeMediaInPlace = useCallback((removeIds: Set<string>) => {
+    const prev = itemsRef.current;
+    const next = prev.filter((it) => !removeIds.has(it.id));
+    const removedCount = prev.length - next.length;
+    setItems(next);
+    if (removedCount > 0) {
+      setTotal((t) => Math.max(0, t - removedCount));
+    }
+    setLightboxIndex((curIdx) => {
+      if (curIdx === null) return null;
+      if (next.length === 0) return null;
+      return Math.min(curIdx, next.length - 1);
+    });
+  }, []);
+
+  const handleLightboxMediaChanged = useCallback(
+    (change: LightboxMediaChange) => {
+      if (change.kind === "deleted") {
+        removeMediaInPlace(new Set([change.mediaId]));
+        void refreshBucketsQuietly();
+        onLibraryChanged();
+        return;
+      }
+
+      if (change.kind === "album_changed") {
+        if (activeAlbum && activeAlbum.id === change.albumId && change.removed) {
+          removeMediaInPlace(new Set([change.mediaId]));
+        }
+        onLibraryChanged();
+        return;
+      }
+
+      const updated = change.media;
+      const shouldDrop =
+        updated.is_hidden !== showHidden || (favoritesOnly && !updated.is_favorite);
+      if (shouldDrop) {
+        removeMediaInPlace(new Set([updated.id]));
+      } else {
+        setItems((prev) =>
+          prev.map((it) =>
+            it.id === updated.id
+              ? {
+                  ...it,
+                  is_favorite: updated.is_favorite,
+                  is_hidden: updated.is_hidden,
+                  captured_at_utc: updated.captured_at_utc,
+                  date_source: updated.date_source,
+                  geo_city: updated.geo_city,
+                  geo_state: updated.geo_state,
+                  geo_country: updated.geo_country,
+                }
+              : it,
+          ),
+        );
+      }
+      void refreshBucketsQuietly();
+      onLibraryChanged();
+    },
+    [
+      activeAlbum,
+      favoritesOnly,
+      onLibraryChanged,
+      refreshBucketsQuietly,
+      removeMediaInPlace,
+      showHidden,
+    ],
+  );
+
   const toggleSelect = (mediaId: string) => {
     setSelectedIds((prev) => {
       const next = new Set(prev);
@@ -326,36 +427,47 @@ export function PhotosView({
 
   const handleBatchRemoveFromAlbum = async () => {
     if (!activeAlbum || activeAlbum.album_type !== "manual" || selectedIds.size === 0) return;
-    await engineApi.removeItemsFromAlbum(activeAlbum.id, Array.from(selectedIds));
-    setBatchMessage(`Removed ${selectedIds.size} item(s) from "${activeAlbum.title}".`);
+    const ids = new Set(selectedIds);
+    await engineApi.removeItemsFromAlbum(activeAlbum.id, Array.from(ids));
+    setBatchMessage(`Removed ${ids.size} item(s) from "${activeAlbum.title}".`);
     setSelectedIds(new Set());
     setSelectMode(false);
+    removeMediaInPlace(ids);
     onLibraryChanged();
-    void loadFirstPage();
   };
 
   const handleBatchFavorite = async (fav: boolean) => {
     if (selectedIds.size === 0) return;
+    const ids = new Set(selectedIds);
     await engineApi.batchUpdateMedia({
-      media_ids: Array.from(selectedIds),
+      media_ids: Array.from(ids),
       is_favorite: fav,
     });
     setSelectedIds(new Set());
     setSelectMode(false);
+    if (favoritesOnly && !fav) {
+      removeMediaInPlace(ids);
+    } else {
+      setItems((prev) => prev.map((it) => (ids.has(it.id) ? { ...it, is_favorite: fav } : it)));
+    }
+    void refreshBucketsQuietly();
     onLibraryChanged();
-    void loadFirstPage();
   };
 
   const handleBatchHide = async (hidden: boolean) => {
     if (selectedIds.size === 0) return;
+    const ids = new Set(selectedIds);
     await engineApi.batchUpdateMedia({
-      media_ids: Array.from(selectedIds),
+      media_ids: Array.from(ids),
       is_hidden: hidden,
     });
     setSelectedIds(new Set());
     setSelectMode(false);
+    if (hidden !== showHidden) {
+      removeMediaInPlace(ids);
+    }
+    void refreshBucketsQuietly();
     onLibraryChanged();
-    void loadFirstPage();
   };
 
   const groupedSections = useMemo(() => {
@@ -938,12 +1050,14 @@ export function PhotosView({
           index={lightboxIndex}
           albums={albums}
           safeDeleteMode={safeDeleteMode}
-          onClose={() => setLightboxIndex(null)}
-          onNavigate={(nextIdx) => setLightboxIndex(nextIdx)}
-          onMediaChanged={() => {
-            onLibraryChanged();
-            void loadFirstPage();
+          onClose={(lastViewedId) => {
+            setLightboxIndex(null);
+            window.requestAnimationFrame(() =>
+              revealTileIfOffscreen(galleryMainRef.current, lastViewedId),
+            );
           }}
+          onNavigate={(nextIdx) => setLightboxIndex(nextIdx)}
+          onMediaChanged={handleLightboxMediaChanged}
         />
       )}
 
