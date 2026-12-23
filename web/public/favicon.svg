@@ -2,7 +2,7 @@
   <defs>
     <linearGradient id="bg3" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0%" stop-color="#FFFFFF"/>
-      <stop offset="100%" stop-color="#EEF2FF"/>
+      <stop offset="100%" stop-color="#E8EEFF"/>
     </linearGradient>
     <linearGradient id="pRed" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0%" stop-color="#FB7185"/>
@@ -24,23 +24,25 @@
       <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#1E293B" flood-opacity="0.18"/>
     </filter>
   </defs>
-  <rect x="28" y="28" width="456" height="456" rx="112" fill="url(#bg3)"/>
-  <rect x="31" y="31" width="450" height="450" rx="109" fill="none" stroke="#CBD5E1" stroke-width="6"/>
+  <rect x="6" y="6" width="500" height="500" rx="114" fill="url(#bg3)"/>
+  <rect x="10" y="10" width="492" height="492" rx="110" fill="none" stroke="#B6C4D8" stroke-width="8"/>
 
-  <!-- Four overlapping rounded shutter petals -->
-  <g filter="url(#sh3)">
-    <!-- Top petal (Coral Red) -->
-    <path d="M256 256 L256 84 C324 84 368 134 368 192 C368 232 324 256 256 256 Z" fill="url(#pRed)" fill-opacity="0.95"/>
-    <!-- Right petal (Sky Blue) -->
-    <path d="M256 256 L428 256 C428 324 378 368 320 368 C280 368 256 324 256 256 Z" fill="url(#pBlue)" fill-opacity="0.95"/>
-    <!-- Bottom petal (Emerald Green) -->
-    <path d="M256 256 L256 428 C188 428 144 378 144 320 C144 280 188 256 256 256 Z" fill="url(#pGreen)" fill-opacity="0.95"/>
-    <!-- Left petal (Warm Amber) -->
-    <path d="M256 256 L84 256 C84 188 134 144 192 144 C232 144 256 188 256 256 Z" fill="url(#pAmber)" fill-opacity="0.95"/>
+  <!-- Four overlapping rounded shutter petals scaled for full desktop icon presence -->
+  <g transform="translate(256 256) scale(1.16) translate(-256 -256)">
+    <g filter="url(#sh3)">
+      <!-- Top petal (Coral Red) -->
+      <path d="M256 256 L256 84 C324 84 368 134 368 192 C368 232 324 256 256 256 Z" fill="url(#pRed)" fill-opacity="0.96"/>
+      <!-- Right petal (Sky Blue) -->
+      <path d="M256 256 L428 256 C428 324 378 368 320 368 C280 368 256 324 256 256 Z" fill="url(#pBlue)" fill-opacity="0.96"/>
+      <!-- Bottom petal (Emerald Green) -->
+      <path d="M256 256 L256 428 C188 428 144 378 144 320 C144 280 188 256 256 256 Z" fill="url(#pGreen)" fill-opacity="0.96"/>
+      <!-- Left petal (Warm Amber) -->
+      <path d="M256 256 L84 256 C84 188 134 144 192 144 C232 144 256 188 256 256 Z" fill="url(#pAmber)" fill-opacity="0.96"/>
+    </g>
+
+    <!-- Crisp inner aperture circle -->
+    <circle cx="256" cy="256" r="46" fill="#FFFFFF"/>
+    <circle cx="256" cy="256" r="24" fill="#2563EB"/>
+    <circle cx="248" cy="248" r="7" fill="#FFFFFF" fill-opacity="0.88"/>
   </g>
-
-  <!-- Crisp inner aperture circle -->
-  <circle cx="256" cy="256" r="46" fill="#FFFFFF"/>
-  <circle cx="256" cy="256" r="24" fill="#2563EB"/>
-  <circle cx="248" cy="248" r="7" fill="#FFFFFF" fill-opacity="0.85"/>
 </svg>
