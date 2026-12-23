@@ -1,66 +1,46 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
   <defs>
-    <linearGradient id="bg1" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#3B82F6"/>
-      <stop offset="52%" stop-color="#2563EB"/>
-      <stop offset="100%" stop-color="#4338CA"/>
+    <linearGradient id="bg3" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#EEF2FF"/>
     </linearGradient>
-    <linearGradient id="sky1" x1="0" y1="0" x2="0" y2="1">
+    <linearGradient id="pRed" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FB7185"/>
+      <stop offset="100%" stop-color="#E11D48"/>
+    </linearGradient>
+    <linearGradient id="pAmber" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0%" stop-color="#FDE047"/>
-      <stop offset="48%" stop-color="#FB923C"/>
-      <stop offset="100%" stop-color="#F43F5E"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
     </linearGradient>
-    <linearGradient id="mtn1" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#4C1D95"/>
-      <stop offset="100%" stop-color="#1E1B4B"/>
+    <linearGradient id="pGreen" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#059669"/>
     </linearGradient>
-    <linearGradient id="mtn2" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#7C3AED"/>
-      <stop offset="100%" stop-color="#312E81"/>
+    <linearGradient id="pBlue" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#2563EB"/>
     </linearGradient>
-    <linearGradient id="gloss1" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.34"/>
-      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
-    </linearGradient>
-    <filter id="sh1" x="-20%" y="-20%" width="140%" height="140%">
-      <feDropShadow dx="0" dy="14" stdDeviation="14" flood-color="#0F172A" flood-opacity="0.32"/>
+    <filter id="sh3" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#1E293B" flood-opacity="0.18"/>
     </filter>
-    <clipPath id="cardClip1">
-      <rect x="134" y="138" width="244" height="196" rx="22"/>
-    </clipPath>
   </defs>
-  <!-- Squircle Base -->
-  <rect x="28" y="28" width="456" height="456" rx="112" fill="url(#bg1)"/>
-  <rect x="28" y="28" width="456" height="228" rx="112" fill="url(#gloss1)"/>
-  <rect x="31" y="31" width="450" height="450" rx="109" fill="none" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="6"/>
+  <rect x="28" y="28" width="456" height="456" rx="112" fill="url(#bg3)"/>
+  <rect x="31" y="31" width="450" height="450" rx="109" fill="none" stroke="#CBD5E1" stroke-width="6"/>
 
-  <!-- Back tilted photo card -->
-  <g transform="rotate(-10 256 266)" filter="url(#sh1)">
-    <rect x="114" y="122" width="272" height="278" rx="34" fill="#E0E7FF" fill-opacity="0.88"/>
-    <rect x="134" y="142" width="232" height="184" rx="20" fill="#93C5FD" fill-opacity="0.65"/>
+  <!-- Four overlapping rounded shutter petals -->
+  <g filter="url(#sh3)">
+    <!-- Top petal (Coral Red) -->
+    <path d="M256 256 L256 84 C324 84 368 134 368 192 C368 232 324 256 256 256 Z" fill="url(#pRed)" fill-opacity="0.95"/>
+    <!-- Right petal (Sky Blue) -->
+    <path d="M256 256 L428 256 C428 324 378 368 320 368 C280 368 256 324 256 256 Z" fill="url(#pBlue)" fill-opacity="0.95"/>
+    <!-- Bottom petal (Emerald Green) -->
+    <path d="M256 256 L256 428 C188 428 144 378 144 320 C144 280 188 256 256 256 Z" fill="url(#pGreen)" fill-opacity="0.95"/>
+    <!-- Left petal (Warm Amber) -->
+    <path d="M256 256 L84 256 C84 188 134 144 192 144 C232 144 256 188 256 256 Z" fill="url(#pAmber)" fill-opacity="0.95"/>
   </g>
 
-  <!-- Front glossy photo card -->
-  <g transform="rotate(5 256 262)" filter="url(#sh1)">
-    <rect x="114" y="118" width="284" height="284" rx="36" fill="#FFFFFF"/>
-    <g clip-path="url(#cardClip1)">
-      <rect x="134" y="138" width="244" height="196" fill="url(#sky1)"/>
-      <circle cx="310" cy="196" r="32" fill="#FEF9C3"/>
-      <circle cx="310" cy="196" r="46" fill="#FEF08A" fill-opacity="0.32"/>
-      <!-- Back hill -->
-      <path d="M120 342 L208 232 Q226 210 246 232 L322 318 L392 342 Z" fill="url(#mtn2)"/>
-      <!-- Front mountain -->
-      <path d="M214 342 L308 242 Q324 225 340 242 L404 342 Z" fill="url(#mtn1)"/>
-      <!-- Warm lake reflection line -->
-      <rect x="134" y="318" width="244" height="20" fill="#1E1B4B" fill-opacity="0.28"/>
-    </g>
-    <!-- Subtle bottom caption bar hint -->
-    <rect x="176" y="356" width="160" height="14" rx="7" fill="#CBD5E1"/>
-  </g>
-
-  <!-- Local AI Sparkle Star -->
-  <g transform="translate(398 112)">
-    <path d="M0 -34 C4 -10 10 -4 34 0 C10 4 4 10 0 34 C-4 10 -10 4 -34 0 C-10 -4 -4 -10 0 -34 Z" fill="#FFFFFF" filter="url(#sh1)"/>
-    <circle cx="-36" cy="-24" r="6" fill="#FEF08A"/>
-  </g>
+  <!-- Crisp inner aperture circle -->
+  <circle cx="256" cy="256" r="46" fill="#FFFFFF"/>
+  <circle cx="256" cy="256" r="24" fill="#2563EB"/>
+  <circle cx="248" cy="248" r="7" fill="#FFFFFF" fill-opacity="0.85"/>
 </svg>
