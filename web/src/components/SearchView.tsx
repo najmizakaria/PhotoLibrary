@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import {
   BatteryWarning,
   CircleDot,
+  Clock,
   Cpu,
   FileText,
   Film,
@@ -26,6 +27,7 @@ import { LightboxModal } from "./LightboxModal";
 import { LivePhotoHoverPreview } from "./LivePhotoHoverPreview";
 import { VideoHoverPreview, computeHoverRatio } from "./VideoHoverPreview";
 import { PHOTO_ZOOM_STOPS, useGridZoom } from "../hooks/useGridZoom";
+import { buildEtaSummaryLine, formatProgressPercent } from "../utils/formatEta";
 
 interface SearchViewProps {
   aiOverview: AiOverview | null;
@@ -149,6 +151,23 @@ export function SearchView({
     job && job.stats.total_pending > 0
       ? Math.min(100, Math.round((job.stats.processed / job.stats.total_pending) * 100))
       : 0;
+  const pctLabel = job
+    ? formatProgressPercent(job.stats.processed, job.stats.total_pending)
+    : "0%";
+  const aiUnit =
+    job?.stats.stage === "videos" || job?.stats.stage === "video_faces" ? "videos" : "photos";
+  const aiEtaLine = job
+    ? buildEtaSummaryLine({
+        state: job.state,
+        stage: job.stats.stage,
+        elapsedSeconds: job.stats.elapsed_seconds,
+        etaSeconds: job.stats.eta_seconds,
+        itemsPerSecond: job.stats.items_per_second,
+        estimatedFinishAt: job.stats.estimated_finish_at,
+        unit: aiUnit,
+        estimatable: job.stats.stage !== "clustering" && job.stats.total_pending > 0,
+      })
+    : "";
 
   return (
     <div className="page-container">
@@ -344,22 +363,28 @@ export function SearchView({
                               : job.stats.stage === "video_faces"
                                 ? "Video Keyframe Faces"
                                 : "Visual AI Embeddings"
-                        } (${job.stats.processed}/${job.stats.total_pending})...`}
+                        } (${job.stats.processed.toLocaleString()}/${job.stats.total_pending.toLocaleString()} • ${pctLabel})...`}
                       {job.state === "paused" &&
-                        `AI indexing paused (${job.stats.processed}/${job.stats.total_pending})`}
+                        `AI indexing paused (${job.stats.processed.toLocaleString()}/${job.stats.total_pending.toLocaleString()} • ${pctLabel})`}
                       {job.state === "paused_battery" &&
                         "AI indexing auto-paused on battery power (plug in or change Settings to resume)"}
                       {job.state === "cancelling" && "Stopping AI job & releasing VRAM..."}
                       {job.state === "completed" &&
                         (job.mode === "videos"
-                          ? `Video AI finished — ${job.stats.videos_processed} video(s), ${job.stats.video_sprites_generated} sprite(s), ${job.stats.video_keyframes_indexed} searchable keyframe(s)`
-                          : `AI job finished — ${job.stats.embedded} embedded, ${job.stats.ocr_processed} OCR scanned (${job.stats.ocr_text_found} with text)`)}
+                          ? `Video AI finished — ${job.stats.videos_processed.toLocaleString()} video(s), ${job.stats.video_sprites_generated.toLocaleString()} sprite(s), ${job.stats.video_keyframes_indexed.toLocaleString()} searchable keyframe(s)`
+                          : `AI job finished — ${job.stats.embedded.toLocaleString()} embedded, ${job.stats.ocr_processed.toLocaleString()} OCR scanned (${job.stats.ocr_text_found.toLocaleString()} with text)`)}
                       {job.state === "failed" && `AI job failed: ${job.last_error ?? "Unknown error"}`}
                     </div>
                     {job.stats.provider_used && job.stats.provider_used !== "unloaded" && (
                       <div className="sync-bar-meta">
                         Active provider: {job.stats.provider_used}
                         {job.stats.errors_count > 0 ? ` • Errors: ${job.stats.errors_count}` : ""}
+                      </div>
+                    )}
+                    {aiEtaLine && (
+                      <div className="job-eta-line">
+                        <Clock size={12} aria-hidden="true" />
+                        <span>{aiEtaLine}</span>
                       </div>
                     )}
                   </div>

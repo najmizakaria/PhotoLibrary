@@ -12,6 +12,7 @@ from typing import Literal
 from ..db.connection import DatabaseManager
 from ..events import EventHub
 from ..scanner.sync import SyncEngine, SyncStats
+from .eta import ProgressEtaEstimator
 
 SyncRunState = Literal["idle", "running", "paused", "cancelling", "completed", "failed"]
 
@@ -56,6 +57,7 @@ class SyncManager:
         self._task: asyncio.Task[None] | None = None
         self._pause_event = threading.Event()
         self._cancel_event = threading.Event()
+        self._eta: ProgressEtaEstimator | None = None
         self._snapshot = SyncStateSnapshot(
             state="idle",
             source_id=None,
@@ -79,19 +81,34 @@ class SyncManager:
 
         self._pause_event.clear()
         self._cancel_event.clear()
+        self._eta = ProgressEtaEstimator()
         self._snapshot = SyncStateSnapshot(
             state="running",
             source_id=source_id,
             started_at=_utc_now(),
             finished_at=None,
             last_error=None,
-            stats=SyncStats().to_dict(),
+            stats=SyncStats(stage="discovering").to_dict(),
         )
         await self._event_hub.publish("sync.started", self._snapshot.to_dict())
 
         loop = asyncio.get_running_loop()
 
         def _handle_progress(stats: SyncStats) -> None:
+            if self._eta is not None:
+                is_processing = stats.stage == "processing" and stats.stage_total > 0
+                stage_key = f"{stats.current_source or ''}:{stats.stage}"
+                snap = self._eta.update(
+                    completed=stats.stage_processed if is_processing else 0,
+                    total=stats.stage_total if is_processing else 0,
+                    stage=stage_key,
+                    estimatable=is_processing,
+                )
+                stats.elapsed_seconds = snap.elapsed_seconds
+                stats.eta_seconds = snap.eta_seconds
+                stats.items_per_second = snap.items_per_second
+                stats.estimated_finish_at = snap.estimated_finish_at
+
             self._snapshot.stats = stats.to_dict()
             payload = self._snapshot.to_dict()
 
@@ -110,6 +127,12 @@ class SyncManager:
             )
             try:
                 final_stats = await asyncio.to_thread(engine.sync_sources, source_id)
+                if self._eta is not None:
+                    done_snap = self._eta.finish()
+                    final_stats.elapsed_seconds = done_snap.elapsed_seconds
+                    final_stats.eta_seconds = 0.0
+                    final_stats.items_per_second = done_snap.items_per_second
+                    final_stats.estimated_finish_at = done_snap.estimated_finish_at
                 self._snapshot.stats = final_stats.to_dict()
                 self._snapshot.finished_at = _utc_now()
                 self._snapshot.state = "idle" if self._cancel_event.is_set() else "completed"
@@ -126,6 +149,9 @@ class SyncManager:
     async def pause(self) -> SyncStateSnapshot:
         if self.is_active and not self._pause_event.is_set():
             self._pause_event.set()
+            if self._eta is not None:
+                paused_snap = self._eta.pause()
+                self._snapshot.stats.update(paused_snap.to_dict())
             self._snapshot.state = "paused"
             await self._event_hub.publish("sync.paused", self._snapshot.to_dict())
         return self._snapshot
@@ -133,6 +159,8 @@ class SyncManager:
     async def resume(self) -> SyncStateSnapshot:
         if self.is_active and self._pause_event.is_set():
             self._pause_event.clear()
+            if self._eta is not None:
+                self._eta.resume()
             self._snapshot.state = "running"
             await self._event_hub.publish("sync.resumed", self._snapshot.to_dict())
         return self._snapshot

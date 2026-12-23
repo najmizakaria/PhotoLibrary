@@ -11,6 +11,7 @@ import {
   ArrowLeft,
   ArrowRight,
   Check,
+  Clock,
   Eye,
   EyeOff,
   GitMerge,
@@ -33,6 +34,7 @@ import { engineApi, faceCropUrl } from "../api/client";
 import type { AiOverview, FaceDetection, Person } from "../api/types";
 import { GridZoomControl, GridZoomHud } from "./GridZoomControl";
 import { FACE_ZOOM_STOPS, useGridZoom } from "../hooks/useGridZoom";
+import { buildEtaSummaryLine, formatProgressPercent } from "../utils/formatEta";
 
 interface PeopleViewProps {
   aiOverview: AiOverview | null;
@@ -516,6 +518,21 @@ export function PeopleView({
     job && job.stats.total_pending > 0
       ? Math.min(100, Math.round((job.stats.processed / job.stats.total_pending) * 100))
       : 0;
+  const pctLabel = job
+    ? formatProgressPercent(job.stats.processed, job.stats.total_pending)
+    : "0%";
+  const faceEtaLine = job
+    ? buildEtaSummaryLine({
+        state: job.state,
+        stage: job.stats.stage,
+        elapsedSeconds: job.stats.elapsed_seconds,
+        etaSeconds: job.stats.eta_seconds,
+        itemsPerSecond: job.stats.items_per_second,
+        estimatedFinishAt: job.stats.estimated_finish_at,
+        unit: "photos",
+        estimatable: job.stats.stage !== "clustering" && job.stats.total_pending > 0,
+      })
+    : "";
 
   // --- Person Detail & Split View ---
   if (selectedPerson) {
@@ -903,14 +920,21 @@ export function PeopleView({
                       {job.state === "running" &&
                         (job.stats.stage === "clustering"
                           ? "Grouping faces into People clusters..."
-                          : `Detecting faces (${job.stats.processed}/${job.stats.total_pending}) — ${job.stats.faces_detected} found`)}
-                      {job.state === "paused" && "Face scan paused"}
+                          : `Detecting faces (${job.stats.processed.toLocaleString()}/${job.stats.total_pending.toLocaleString()} • ${pctLabel}) — ${job.stats.faces_detected.toLocaleString()} found`)}
+                      {job.state === "paused" &&
+                        `Face scan paused (${job.stats.processed.toLocaleString()}/${job.stats.total_pending.toLocaleString()} • ${pctLabel})`}
                       {job.state === "paused_battery" && "Face scan auto-paused on battery"}
                       {job.state === "cancelling" && "Stopping face scan & releasing VRAM..."}
                     </div>
                     {job.stats.provider_used && job.stats.provider_used !== "unloaded" && (
                       <div className="sync-bar-meta">
                         Active provider: {job.stats.provider_used}
+                      </div>
+                    )}
+                    {faceEtaLine && (
+                      <div className="job-eta-line">
+                        <Clock size={12} aria-hidden="true" />
+                        <span>{faceEtaLine}</span>
                       </div>
                     )}
                   </div>

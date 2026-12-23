@@ -25,6 +25,7 @@ from ..db.connection import DatabaseManager
 from ..db.repository import CatalogRepository
 from ..events import EventHub
 from ..media.video_intel import extract_video_keyframes, generate_video_sprite
+from .eta import ProgressEtaEstimator
 
 AiJobMode = Literal["embeddings", "ocr", "faces", "videos", "all"]
 AiJobState = Literal[
@@ -58,6 +59,10 @@ class AiJobStats:
     video_sprites_generated: int = 0
     video_keyframes_indexed: int = 0
     errors_count: int = 0
+    elapsed_seconds: float = 0.0
+    eta_seconds: float | None = None
+    items_per_second: float | None = None
+    estimated_finish_at: str | None = None
     recent_errors: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, object]:
@@ -75,6 +80,10 @@ class AiJobStats:
             "video_sprites_generated": self.video_sprites_generated,
             "video_keyframes_indexed": self.video_keyframes_indexed,
             "errors_count": self.errors_count,
+            "elapsed_seconds": self.elapsed_seconds,
+            "eta_seconds": self.eta_seconds,
+            "items_per_second": self.items_per_second,
+            "estimated_finish_at": self.estimated_finish_at,
             "recent_errors": list(self.recent_errors),
         }
 
@@ -136,6 +145,7 @@ class AiJobManager:
         self._task: asyncio.Task[None] | None = None
         self._pause_event = threading.Event()
         self._cancel_event = threading.Event()
+        self._eta: ProgressEtaEstimator | None = None
         self._snapshot = AiJobSnapshot(
             state="idle",
             mode=None,
@@ -276,6 +286,7 @@ class AiJobManager:
 
         self._pause_event.clear()
         self._cancel_event.clear()
+        self._eta = ProgressEtaEstimator()
         self._snapshot = AiJobSnapshot(
             state="running",
             mode=mode,
@@ -287,10 +298,34 @@ class AiJobManager:
         await self._event_hub.publish("ai.started", self._snapshot.to_dict())
 
         loop = asyncio.get_running_loop()
+        estimatable_stages = {"embeddings", "ocr", "faces", "videos", "video_faces"}
 
         def _publish(event_type: str, stats: AiJobStats, state: AiJobState | None = None) -> None:
             if state is not None:
                 self._snapshot.state = state
+
+            if self._eta is not None:
+                cur_state = self._snapshot.state
+                if cur_state in ("downloading", "paused", "paused_battery"):
+                    snap = self._eta.pause()
+                else:
+                    self._eta.resume()
+                    can_estimate = (
+                        cur_state == "running"
+                        and stats.stage in estimatable_stages
+                        and stats.total_pending > 0
+                    )
+                    snap = self._eta.update(
+                        completed=stats.processed,
+                        total=stats.total_pending,
+                        stage=stats.stage,
+                        estimatable=can_estimate,
+                    )
+                stats.elapsed_seconds = snap.elapsed_seconds
+                stats.eta_seconds = snap.eta_seconds
+                stats.items_per_second = snap.items_per_second
+                stats.estimated_finish_at = snap.estimated_finish_at
+
             self._snapshot.stats = stats.to_dict()
             payload = self._snapshot.to_dict()
 
@@ -303,6 +338,12 @@ class AiJobManager:
             stats = AiJobStats(stage=mode)
             try:
                 await asyncio.to_thread(self._run_pipeline_sync, mode, stats, _publish)
+                if self._eta is not None:
+                    done_snap = self._eta.finish()
+                    stats.elapsed_seconds = done_snap.elapsed_seconds
+                    stats.eta_seconds = 0.0
+                    stats.items_per_second = done_snap.items_per_second
+                    stats.estimated_finish_at = done_snap.estimated_finish_at
                 self._snapshot.stats = stats.to_dict()
                 self._snapshot.finished_at = _utc_now()
                 self._snapshot.state = "idle" if self._cancel_event.is_set() else "completed"
@@ -959,6 +1000,9 @@ class AiJobManager:
     async def pause(self) -> AiJobSnapshot:
         if self.is_active and not self._pause_event.is_set():
             self._pause_event.set()
+            if self._eta is not None:
+                paused_snap = self._eta.pause()
+                self._snapshot.stats.update(paused_snap.to_dict())
             self._snapshot.state = "paused"
             await self._event_hub.publish("ai.paused", self._snapshot.to_dict())
         return self._snapshot
@@ -966,6 +1010,8 @@ class AiJobManager:
     async def resume(self) -> AiJobSnapshot:
         if self.is_active and self._pause_event.is_set():
             self._pause_event.clear()
+            if self._eta is not None:
+                self._eta.resume()
             self._snapshot.state = "running"
             await self._event_hub.publish("ai.resumed", self._snapshot.to_dict())
         return self._snapshot

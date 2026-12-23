@@ -2,6 +2,7 @@ import { useState, type FormEvent } from "react";
 import { Download, Folder, FolderOpen, FolderPlus, HardDrive, RefreshCw, Trash2 } from "lucide-react";
 import type { MediaSource, SourceType, SyncStatus } from "../api/types";
 import { ImportWizardModal } from "./ImportWizardModal";
+import { SyncBar } from "./SyncBar";
 
 interface SourcesViewProps {
   sources: MediaSource[];
@@ -16,6 +17,9 @@ interface SourcesViewProps {
   onUnregister: (source: MediaSource) => Promise<void>;
   onPickFolder: () => Promise<string | null>;
   onSyncSource: (sourceId?: string) => void;
+  onPauseSync: () => void;
+  onResumeSync: () => void;
+  onCancelSync: () => void;
 }
 
 export function SourcesView({
@@ -27,6 +31,9 @@ export function SourcesView({
   onUnregister,
   onPickFolder,
   onSyncSource,
+  onPauseSync,
+  onResumeSync,
+  onCancelSync,
 }: SourcesViewProps) {
   const [name, setName] = useState("");
   const [sourceType, setSourceType] = useState<SourceType>("managed");
@@ -184,6 +191,13 @@ export function SourcesView({
           {feedback.text}
         </div>
       )}
+
+      <SyncBar
+        sync={sync}
+        onPause={onPauseSync}
+        onResume={onResumeSync}
+        onCancel={onCancelSync}
+      />
 
       <section aria-label="Registered sources list">
         {sources.length === 0 ? (

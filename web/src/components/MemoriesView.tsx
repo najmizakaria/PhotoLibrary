@@ -29,6 +29,8 @@ import { LightboxModal } from "./LightboxModal";
 import { LivePhotoHoverPreview } from "./LivePhotoHoverPreview";
 import { VideoHoverPreview, computeHoverRatio } from "./VideoHoverPreview";
 import { PHOTO_ZOOM_STOPS, useGridZoom } from "../hooks/useGridZoom";
+import { useElapsedSeconds } from "../hooks/useElapsedSeconds";
+import { formatElapsed } from "../utils/formatEta";
 
 interface MemoriesViewProps {
   albums: Album[];
@@ -56,6 +58,7 @@ export function MemoriesView({ albums, safeDeleteMode, onLibraryChanged }: Memor
   const [includeDismissed, setIncludeDismissed] = useState(false);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
+  const busyElapsed = useElapsedSeconds(busy);
   const [feedback, setFeedback] = useState<{ kind: "success" | "error"; text: string } | null>(
     null,
   );
@@ -539,7 +542,11 @@ export function MemoriesView({ albums, safeDeleteMode, onLibraryChanged }: Memor
             onClick={() => void handleGenerate()}
           >
             <RefreshCw size={15} className={busy ? "spin" : ""} aria-hidden="true" />
-            {busy ? "Generating..." : "Generate / Refresh Memories"}
+            {busy
+              ? busyElapsed >= 1
+                ? `Generating... (${formatElapsed(busyElapsed)})`
+                : "Generating..."
+              : "Generate / Refresh Memories"}
           </button>
         </div>
       </header>

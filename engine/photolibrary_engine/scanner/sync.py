@@ -38,12 +38,15 @@ class SyncErrorItem:
 
 @dataclass
 class SyncStats:
+    stage: str = "idle"
     sources_total: int = 0
     sources_completed: int = 0
     sources_offline: int = 0
     current_source: str | None = None
     files_discovered: int = 0
     files_processed: int = 0
+    stage_total: int = 0
+    stage_processed: int = 0
     unchanged: int = 0
     added: int = 0
     updated: int = 0
@@ -51,16 +54,23 @@ class SyncStats:
     missing: int = 0
     thumbnails_generated: int = 0
     errors_count: int = 0
+    elapsed_seconds: float = 0.0
+    eta_seconds: float | None = None
+    items_per_second: float | None = None
+    estimated_finish_at: str | None = None
     recent_errors: list[SyncErrorItem] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, object]:
         return {
+            "stage": self.stage,
             "sources_total": self.sources_total,
             "sources_completed": self.sources_completed,
             "sources_offline": self.sources_offline,
             "current_source": self.current_source,
             "files_discovered": self.files_discovered,
             "files_processed": self.files_processed,
+            "stage_total": self.stage_total,
+            "stage_processed": self.stage_processed,
             "unchanged": self.unchanged,
             "added": self.added,
             "updated": self.updated,
@@ -68,6 +78,10 @@ class SyncStats:
             "missing": self.missing,
             "thumbnails_generated": self.thumbnails_generated,
             "errors_count": self.errors_count,
+            "elapsed_seconds": self.elapsed_seconds,
+            "eta_seconds": self.eta_seconds,
+            "items_per_second": self.items_per_second,
+            "estimated_finish_at": self.estimated_finish_at,
             "recent_errors": [
                 {
                     "source_name": e.source_name,
@@ -170,6 +184,7 @@ class SyncEngine:
             stats.sources_completed += 1
             self._emit(stats, force=True)
 
+        stats.stage = "completed"
         stats.current_source = None
         self._emit(stats, force=True)
         return stats
@@ -223,6 +238,8 @@ class SyncEngine:
             )
 
         existing_by_path = self._load_source_existing(src_id)
+        stats.stage = "discovering"
+        self._emit(stats, force=True)
         discovered = self._discover_files(resolved_path, stats, src_name)
         if self._check_control():
             self._mark_source_online(src_id, completed=False)
@@ -234,6 +251,7 @@ class SyncEngine:
         resume_thumbs: list[tuple[str, _DiscoveredFile]] = []
 
         # Stage 1: Fast stat-only pass (skips unchanged files without reading bytes)
+        stats.stage = "scanning"
         has_ffmpeg = find_tool("ffmpeg") is not None
         for item in discovered:
             seen_paths.add(item.relative_path)
@@ -279,6 +297,11 @@ class SyncEngine:
         reconciled_ids: set[str] = set()
 
         # Stage 2: Process changed, moved, or newly added files
+        stats.stage = "processing"
+        stats.stage_total = len(to_process) + len(resume_thumbs)
+        stats.stage_processed = 0
+        self._emit(stats, force=True)
+
         for item in to_process:
             if self._check_control():
                 self._mark_source_online(src_id, completed=False)
@@ -298,6 +321,7 @@ class SyncEngine:
                 self._record_error(stats, src_name, item.relative_path, exc)
             finally:
                 stats.files_processed += 1
+                stats.stage_processed += 1
                 self._emit(stats)
 
         # Resume any pending thumbnails left over from an earlier interrupted sync
@@ -306,6 +330,7 @@ class SyncEngine:
                 self._mark_source_online(src_id, completed=False)
                 return
             self._generate_and_store_thumbnail(media_id, item, stats)
+            stats.stage_processed += 1
             self._emit(stats)
 
         # Mark truly disappeared files as 'missing' (never auto-deleted)
@@ -319,7 +344,9 @@ class SyncEngine:
                 )
             stats.missing += len(missing_ids)
 
-        # Pair companion Live Photos (e.g., IMG_1234.HEIC + IMG_1234.MOV in same folder)
+        # Pair companion Live Photos, backfill Android Motion Photos & offline geo
+        stats.stage = "finalizing"
+        self._emit(stats, force=True)
         self._pair_live_photos(src_id)
         # Detect embedded Android/Samsung Motion Photos on any newly migrated photos once
         self._backfill_android_motion_photos(src_id, resolved_path)

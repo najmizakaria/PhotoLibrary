@@ -1,6 +1,16 @@
 import { useState } from "react";
-import { AlertTriangle, ChevronDown, ChevronUp, Pause, Play, RefreshCw, X } from "lucide-react";
+import {
+  AlertTriangle,
+  ChevronDown,
+  ChevronUp,
+  Clock,
+  Pause,
+  Play,
+  RefreshCw,
+  X,
+} from "lucide-react";
 import type { SyncStatus } from "../api/types";
+import { buildEtaSummaryLine, formatProgressPercent } from "../utils/formatEta";
 
 interface SyncBarProps {
   sync: SyncStatus;
@@ -20,10 +30,36 @@ export function SyncBar({ sync, onPause, onResume, onCancel }: SyncBarProps) {
     return null;
   }
 
-  // Keep bar compact after clean completion with no changes only if just finished
   const discovered = sync.stats.files_discovered;
   const processed = sync.stats.files_processed;
+  const stage = sync.stats.stage ?? "processing";
   const pct = discovered > 0 ? Math.min(100, Math.round((processed / discovered) * 100)) : 0;
+  const pctLabel = formatProgressPercent(processed, discovered);
+  const srcName = sync.stats.current_source ?? "library";
+
+  const isDiscovering = stage === "discovering" && sync.state === "running";
+  const isFinalizing = stage === "finalizing" && sync.state === "running";
+  const isProcessing = stage === "processing";
+
+  const etaLine = buildEtaSummaryLine({
+    state: sync.state,
+    stage,
+    elapsedSeconds: sync.stats.elapsed_seconds,
+    etaSeconds: sync.stats.eta_seconds,
+    itemsPerSecond: sync.stats.items_per_second,
+    estimatedFinishAt: sync.stats.estimated_finish_at,
+    unit: "files",
+    estimatable: isProcessing && (sync.stats.stage_total ?? 0) > 0,
+  });
+
+  let runningTitle = `Syncing ${srcName}... (${processed.toLocaleString()}/${discovered.toLocaleString()} • ${pctLabel})`;
+  if (isDiscovering) {
+    runningTitle = `Discovering files in ${srcName}... (${discovered.toLocaleString()} found)`;
+  } else if (stage === "scanning") {
+    runningTitle = `Checking unchanged files in ${srcName}... (${processed.toLocaleString()}/${discovered.toLocaleString()})`;
+  } else if (isFinalizing) {
+    runningTitle = `Finalizing Live Photos & offline locations in ${srcName}...`;
+  }
 
   return (
     <section
@@ -44,21 +80,26 @@ export function SyncBar({ sync, onPause, onResume, onCancel }: SyncBarProps) {
 
           <div>
             <div className="sync-bar-title">
-              {sync.state === "running" &&
-                `Syncing ${sync.stats.current_source ?? "library"}... (${processed}/${discovered})`}
+              {sync.state === "running" && runningTitle}
               {sync.state === "paused" &&
-                `Sync paused on ${sync.stats.current_source ?? "library"} (${processed}/${discovered})`}
+                `Sync paused on ${srcName} (${processed.toLocaleString()}/${discovered.toLocaleString()} • ${pctLabel})`}
               {sync.state === "cancelling" && "Stopping sync safely..."}
               {sync.state === "completed" &&
-                `Last sync complete — ${sync.stats.added} added, ${sync.stats.moved} moved, ${sync.stats.unchanged} unchanged`}
+                `Last sync complete — ${sync.stats.added.toLocaleString()} added, ${sync.stats.moved.toLocaleString()} moved, ${sync.stats.unchanged.toLocaleString()} unchanged`}
               {sync.state === "failed" && `Sync failed: ${sync.last_error ?? "Unknown error"}`}
             </div>
             <div className="sync-bar-meta">
               Sources: {sync.stats.sources_completed}/{sync.stats.sources_total}
               {sync.stats.sources_offline > 0 ? ` (${sync.stats.sources_offline} offline)` : ""}
-              {" • "}Thumbs: {sync.stats.thumbnails_generated}
-              {sync.stats.missing > 0 ? ` • Missing: ${sync.stats.missing}` : ""}
+              {" • "}Thumbs: {sync.stats.thumbnails_generated.toLocaleString()}
+              {sync.stats.missing > 0 ? ` • Missing: ${sync.stats.missing.toLocaleString()}` : ""}
             </div>
+            {etaLine && (
+              <div className="job-eta-line">
+                <Clock size={12} aria-hidden="true" />
+                <span>{etaLine}</span>
+              </div>
+            )}
           </div>
         </div>
 
@@ -96,10 +137,15 @@ export function SyncBar({ sync, onPause, onResume, onCancel }: SyncBarProps) {
       </div>
 
       {isActive && (
-        <div className="sync-progress-track" role="progressbar" aria-valuenow={pct} aria-valuemax={100}>
+        <div
+          className="sync-progress-track"
+          role="progressbar"
+          aria-valuenow={isDiscovering ? undefined : pct}
+          aria-valuemax={100}
+        >
           <div
-            className={`sync-progress-fill ${discovered === 0 ? "indeterminate" : ""}`}
-            style={{ width: discovered > 0 ? `${pct}%` : "35%" }}
+            className={`sync-progress-fill ${discovered === 0 || isDiscovering ? "indeterminate" : ""}`}
+            style={{ width: discovered > 0 && !isDiscovering ? `${Math.max(2, pct)}%` : "35%" }}
           />
         </div>
       )}

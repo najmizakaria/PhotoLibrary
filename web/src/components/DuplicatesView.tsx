@@ -7,6 +7,8 @@ import type {
   DuplicateScanResult,
   SafeDeleteMode,
 } from "../api/types";
+import { useElapsedSeconds } from "../hooks/useElapsedSeconds";
+import { formatElapsed } from "../utils/formatEta";
 
 interface DuplicatesViewProps {
   safeDeleteMode: SafeDeleteMode;
@@ -27,6 +29,7 @@ export function DuplicatesView({
   const [matchFilter, setMatchFilter] = useState<DuplicateMatchType | "">("");
   const [loading, setLoading] = useState(true);
   const [scanning, setScanning] = useState(false);
+  const scanElapsed = useElapsedSeconds(scanning);
   const [summary, setSummary] = useState<DuplicateScanResult | null>(null);
   const [confirmMediaId, setConfirmMediaId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -141,7 +144,11 @@ export function DuplicatesView({
           disabled={scanning}
         >
           <RefreshCw size={15} className={scanning ? "spin" : ""} aria-hidden="true" />
-          {scanning ? "Scanning..." : "Scan for Duplicates"}
+          {scanning
+            ? scanElapsed >= 1
+              ? `Scanning... (${formatElapsed(scanElapsed)})`
+              : "Scanning..."
+            : "Scan for Duplicates"}
         </button>
       </header>
 

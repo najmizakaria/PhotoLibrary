@@ -38,6 +38,7 @@ import { PhotosView } from "./components/PhotosView";
 import { SearchView } from "./components/SearchView";
 import { SettingsView } from "./components/SettingsView";
 import { SourcesView } from "./components/SourcesView";
+import { formatEtaRemaining, formatProgressPercent } from "./utils/formatEta";
 
 type TabId =
   | "photos"
@@ -474,6 +475,137 @@ export function App() {
         </nav>
 
         <div className="sidebar-footer">
+          {(() => {
+            const syncActive =
+              sync.state === "running" || sync.state === "paused" || sync.state === "cancelling";
+            const aiJob = aiOverview?.job;
+            const aiActive = Boolean(
+              aiJob &&
+                (aiJob.state === "running" ||
+                  aiJob.state === "downloading" ||
+                  aiJob.state === "paused" ||
+                  aiJob.state === "paused_battery" ||
+                  aiJob.state === "cancelling"),
+            );
+            if (!syncActive && !aiActive) return null;
+
+            const syncDiscovered = sync.stats.files_discovered;
+            const syncProcessed = sync.stats.files_processed;
+            const syncPct =
+              syncDiscovered > 0
+                ? Math.min(100, Math.round((syncProcessed / syncDiscovered) * 100))
+                : 0;
+            const syncEta = formatEtaRemaining(sync.stats.eta_seconds);
+
+            const aiPct =
+              aiJob && aiJob.stats.total_pending > 0
+                ? Math.min(100, Math.round((aiJob.stats.processed / aiJob.stats.total_pending) * 100))
+                : 0;
+            const aiEta = formatEtaRemaining(aiJob?.stats.eta_seconds);
+            const aiLabel =
+              aiJob?.stats.stage === "ocr"
+                ? "Local OCR"
+                : aiJob?.stats.stage === "faces" || aiJob?.stats.stage === "clustering"
+                  ? "Face Scan"
+                  : aiJob?.stats.stage === "videos" || aiJob?.stats.stage === "video_faces"
+                    ? "Video AI"
+                    : "Visual AI";
+
+            return (
+              <div className="sidebar-jobs">
+                {syncActive && (
+                  <button
+                    type="button"
+                    className="sidebar-job-card"
+                    onClick={() => handleTabChange("photos")}
+                    title="Jump to live Sync progress"
+                  >
+                    <div className="sidebar-job-top">
+                      <span className="sidebar-job-title">
+                        {sync.state === "paused" ? "Sync Paused" : "Syncing"}
+                      </span>
+                      <span className="sidebar-job-pct">
+                        {sync.stats.stage === "discovering"
+                          ? `${syncDiscovered.toLocaleString()} found`
+                          : formatProgressPercent(syncProcessed, syncDiscovered)}
+                      </span>
+                    </div>
+                    <div className="sidebar-job-bar">
+                      <div
+                        className="sidebar-job-fill"
+                        style={{
+                          width:
+                            syncDiscovered > 0 && sync.stats.stage !== "discovering"
+                              ? `${Math.max(4, syncPct)}%`
+                              : "30%",
+                        }}
+                      />
+                    </div>
+                    <div className="sidebar-job-sub">
+                      {sync.state === "paused"
+                        ? syncEta
+                          ? `Paused • ${syncEta}`
+                          : "Paused"
+                        : sync.stats.stage === "discovering"
+                          ? "Discovering files..."
+                          : sync.stats.stage === "finalizing"
+                            ? "Finalizing..."
+                            : syncEta ?? "Estimating..."}
+                    </div>
+                  </button>
+                )}
+
+                {aiActive && aiJob && (
+                  <button
+                    type="button"
+                    className="sidebar-job-card"
+                    onClick={() =>
+                      handleTabChange(
+                        aiJob.mode === "faces" ||
+                          aiJob.stats.stage === "faces" ||
+                          aiJob.stats.stage === "clustering"
+                          ? "people"
+                          : "search",
+                      )
+                    }
+                    title={`Jump to ${aiLabel} progress`}
+                  >
+                    <div className="sidebar-job-top">
+                      <span className="sidebar-job-title">{aiLabel}</span>
+                      <span className="sidebar-job-pct">
+                        {aiJob.state === "downloading"
+                          ? "DL"
+                          : formatProgressPercent(aiJob.stats.processed, aiJob.stats.total_pending)}
+                      </span>
+                    </div>
+                    <div className="sidebar-job-bar">
+                      <div
+                        className="sidebar-job-fill"
+                        style={{
+                          width:
+                            aiJob.state === "downloading" ? "35%" : `${Math.max(4, aiPct)}%`,
+                        }}
+                      />
+                    </div>
+                    <div className="sidebar-job-sub">
+                      {aiJob.state === "paused"
+                        ? aiEta
+                          ? `Paused • ${aiEta}`
+                          : "Paused"
+                        : aiJob.state === "paused_battery"
+                          ? "Paused (Battery)"
+                          : aiJob.state === "downloading"
+                            ? "Downloading model..."
+                            : aiJob.stats.stage === "clustering"
+                              ? "Clustering faces..."
+                              : aiEta ?? "Estimating..."}
+                    </div>
+                  </button>
+                )}
+              </div>
+            );
+          })()}
+
           <div className="status-badge">
             <span
               className={`status-dot ${status && wsConnected ? "online" : "offline"}`}
@@ -621,6 +753,9 @@ export function App() {
                 onUnregister={handleUnregisterSource}
                 onPickFolder={handlePickFolder}
                 onSyncSource={(srcId) => void handleStartSync(srcId)}
+                onPauseSync={() => void handlePauseSync()}
+                onResumeSync={() => void handleResumeSync()}
+                onCancelSync={() => void handleCancelSync()}
               />
             )}
             {tab === "overview" && (

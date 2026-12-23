@@ -35,12 +35,15 @@ class SyncErrorResponse(BaseModel):
 
 
 class SyncStatsResponse(BaseModel):
+    stage: str = "idle"
     sources_total: int = 0
     sources_completed: int = 0
     sources_offline: int = 0
     current_source: str | None = None
     files_discovered: int = 0
     files_processed: int = 0
+    stage_total: int = 0
+    stage_processed: int = 0
     unchanged: int = 0
     added: int = 0
     updated: int = 0
@@ -48,6 +51,10 @@ class SyncStatsResponse(BaseModel):
     missing: int = 0
     thumbnails_generated: int = 0
     errors_count: int = 0
+    elapsed_seconds: float = 0.0
+    eta_seconds: float | None = None
+    items_per_second: float | None = None
+    estimated_finish_at: str | None = None
     recent_errors: list[SyncErrorResponse] = Field(default_factory=list)
 
 
@@ -367,6 +374,10 @@ class AiJobStatsResponse(BaseModel):
     video_sprites_generated: int = 0
     video_keyframes_indexed: int = 0
     errors_count: int = 0
+    elapsed_seconds: float = 0.0
+    eta_seconds: float | None = None
+    items_per_second: float | None = None
+    estimated_finish_at: str | None = None
     recent_errors: list[str] = Field(default_factory=list)
 
 

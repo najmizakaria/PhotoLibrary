@@ -23,6 +23,8 @@ import type {
   SafeDeleteMode,
   UserSettings,
 } from "../api/types";
+import { useElapsedSeconds } from "../hooks/useElapsedSeconds";
+import { formatElapsed } from "../utils/formatEta";
 
 interface SettingsViewProps {
   settings: UserSettings;
@@ -59,6 +61,7 @@ export function SettingsView({
   const [backups, setBackups] = useState<BackupSnapshot[]>([]);
   const [health, setHealth] = useState<MaintenanceHealthReport | null>(null);
   const [maintBusy, setMaintBusy] = useState(false);
+  const maintElapsed = useElapsedSeconds(maintBusy);
   const [maintMsg, setMaintMsg] = useState<{ kind: "success" | "error"; text: string } | null>(
     null,
   );
@@ -456,6 +459,12 @@ export function SettingsView({
 
       {/* Milestone 6: Maintenance & Repair Center */}
       <section className="card">
+        {maintBusy && maintElapsed >= 1 && (
+          <div className="banner banner-info" style={{ marginBottom: 12 }} role="status">
+            <RefreshCw size={15} className="spin" aria-hidden="true" />
+            <span>Running maintenance task... Elapsed {formatElapsed(maintElapsed)}</span>
+          </div>
+        )}
         <div className="ai-control-header">
           <div>
             <h2 className="card-title">Maintenance &amp; Repair Center</h2>

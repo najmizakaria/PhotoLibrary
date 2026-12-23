@@ -2,6 +2,8 @@ import { useState } from "react";
 import { CheckCircle2, Download, FolderOpen, ShieldCheck, X } from "lucide-react";
 import { engineApi } from "../api/client";
 import type { ImportExecuteResult, ImportPreview, MediaSource } from "../api/types";
+import { useElapsedSeconds } from "../hooks/useElapsedSeconds";
+import { formatElapsed } from "../utils/formatEta";
 
 interface ImportWizardModalProps {
   sources: MediaSource[];
@@ -28,6 +30,7 @@ export function ImportWizardModal({
   const [preview, setPreview] = useState<ImportPreview | null>(null);
   const [result, setResult] = useState<ImportExecuteResult | null>(null);
   const [busy, setBusy] = useState(false);
+  const busyElapsed = useElapsedSeconds(busy);
   const [error, setError] = useState<string | null>(null);
 
   const handleBrowse = async () => {
@@ -194,7 +197,11 @@ export function ImportWizardModal({
               disabled={busy || !importDir.trim() || !targetSourceId}
               onClick={() => void handleAnalyze()}
             >
-              {busy ? "Analyzing..." : "Analyze Folder"}
+              {busy
+                ? busyElapsed >= 1
+                  ? `Analyzing... (${formatElapsed(busyElapsed)})`
+                  : "Analyzing..."
+                : "Analyze Folder"}
             </button>
           ) : !result ? (
             <button
@@ -204,7 +211,11 @@ export function ImportWizardModal({
               onClick={() => void handleExecute()}
             >
               <Download size={15} aria-hidden="true" />
-              {busy ? "Copying & Verifying..." : `Copy ${preview.new_count} New File(s)`}
+              {busy
+                ? busyElapsed >= 1
+                  ? `Copying & Verifying... (${formatElapsed(busyElapsed)})`
+                  : "Copying & Verifying..."
+                : `Copy ${preview.new_count} New File(s)`}
             </button>
           ) : null}
         </div>

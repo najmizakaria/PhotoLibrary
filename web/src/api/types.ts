@@ -31,12 +31,15 @@ export interface SyncErrorItem {
 }
 
 export interface SyncStats {
+  stage?: string;
   sources_total: number;
   sources_completed: number;
   sources_offline: number;
   current_source: string | null;
   files_discovered: number;
   files_processed: number;
+  stage_total?: number;
+  stage_processed?: number;
   unchanged: number;
   added: number;
   updated: number;
@@ -44,6 +47,10 @@ export interface SyncStats {
   missing: number;
   thumbnails_generated: number;
   errors_count: number;
+  elapsed_seconds?: number;
+  eta_seconds?: number | null;
+  items_per_second?: number | null;
+  estimated_finish_at?: string | null;
   recent_errors: SyncErrorItem[];
 }
 
@@ -317,6 +324,10 @@ export interface AiJobStats {
   video_sprites_generated: number;
   video_keyframes_indexed: number;
   errors_count: number;
+  elapsed_seconds?: number;
+  eta_seconds?: number | null;
+  items_per_second?: number | null;
+  estimated_finish_at?: string | null;
   recent_errors: string[];
 }
 
