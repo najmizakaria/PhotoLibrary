@@ -22,10 +22,15 @@ if (-not $SkipTests) {
 }
 
 Write-Host "[2/4] Building React production UI bundle..." -ForegroundColor Cyan
-$env:PATH = "C:\Program Files\nodejs;" + $env:PATH
+$NpmCmd = "C:\Program Files\nodejs\npm.cmd"
+if (Test-Path $NpmCmd) {
+    $env:PATH = "C:\Program Files\nodejs;" + $env:PATH
+} else {
+    $NpmCmd = "npm.cmd"
+}
 Push-Location $WebDir
 try {
-    & "C:\Program Files\nodejs\npm.cmd" run build
+    & $NpmCmd run build
     if ($LASTEXITCODE -ne 0) { throw "Web build failed." }
 } finally {
     Pop-Location

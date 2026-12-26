@@ -228,7 +228,7 @@ export function SourcesView({
                 id="source-path"
                 className="input"
                 type="text"
-                placeholder="D:\PhotoLibrary\Library\Originals\Device1"
+                placeholder="e.g. C:\Users\You\Pictures\Device1"
                 value={rootPath}
                 onChange={(e) => setRootPath(e.target.value)}
                 required

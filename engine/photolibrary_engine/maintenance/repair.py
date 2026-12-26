@@ -172,8 +172,8 @@ def run_health_report(
     }
 
     model_specs = [
-        ("SigLIP 2 Vision (FP16)", Path("siglip2-base-patch16-256") / SIGLIP2_VISION_FILE),
-        ("SigLIP 2 Text (INT8)", Path("siglip2-base-patch16-256") / SIGLIP2_TEXT_FILE),
+        ("SigLIP 2 Vision (FP16)", Path("siglip2-base-patch16-256-ONNX") / SIGLIP2_VISION_FILE),
+        ("SigLIP 2 Text (INT8)", Path("siglip2-base-patch16-256-ONNX") / SIGLIP2_TEXT_FILE),
         ("InsightFace SCRFD-10GF", Path("buffalo_l") / FACE_DET_FILE),
         ("InsightFace ArcFace R50", Path("buffalo_l") / FACE_REC_FILE),
     ]

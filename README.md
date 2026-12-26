@@ -18,25 +18,45 @@ A 100% local, privacy-respecting personal photo & video management desktop appli
 
 ## Quick Start
 
+### Prerequisites & First-Time Setup
+- **Windows 10/11 (x64)** with **Python 3.11+** and **Node.js 20+**
+- **Optional media tools** (recommended for full video thumbnails, hover-scrub sprites, Live/Motion Photos, and RAW/video metadata):
+  - `ffmpeg` / `ffprobe` (e.g. `winget install Gyan.FFmpeg`)
+  - `exiftool` (e.g. `winget install OliverBetz.ExifTool`)
+
+From the repository root:
+```powershell
+# 1. Create Python virtual environment and install the local engine (+ dev tools)
+python -m venv .\engine\.venv
+.\engine\.venv\Scripts\python.exe -m pip install -e ".\engine[dev]"
+
+# 2. Install frontend dependencies and build the React UI bundle
+cd .\web
+npm install
+npm run build
+cd ..
+```
+
 ### Launch Desktop App
 - Double-click **`Launch-PhotoLibrary.bat`** (or **`Launch-PhotoLibrary-Silent.vbs`** for zero console window).
-- Install clean Desktop & Start Menu shortcuts:
+- Install clean Desktop & Start Menu shortcuts (from the repository root):
   ```powershell
-  powershell.exe -ExecutionPolicy Bypass -File D:\PhotoLibrary\Install-Desktop-Shortcut.ps1
+  powershell.exe -ExecutionPolicy Bypass -File .\Install-Desktop-Shortcut.ps1
   ```
 
 ### Run Verification & Packaging
 ```powershell
 # Python lint & full test suite (including 50k-item scale & crash-recovery tests)
-D:\PhotoLibrary\engine\.venv\Scripts\ruff.exe check D:\PhotoLibrary\engine
-D:\PhotoLibrary\engine\.venv\Scripts\pytest.exe D:\PhotoLibrary\engine\tests
+.\engine\.venv\Scripts\ruff.exe check .\engine
+.\engine\.venv\Scripts\pytest.exe .\engine\tests
 
 # Build React production UI bundle
-cd D:\PhotoLibrary\web
+cd .\web
 npm run build
+cd ..
 
 # Build portable release ZIP (output in dist-release/)
-powershell.exe -ExecutionPolicy Bypass -File D:\PhotoLibrary\packaging\Build-Portable-Bundle.ps1
+powershell.exe -ExecutionPolicy Bypass -File .\packaging\Build-Portable-Bundle.ps1
 ```
 
 > **Privacy Note:** Personal photos, SQLite databases, backups, thumbnails, vector indexes, and encrypted biometric files (`Library/`, `Originals/`, `Database/`, `Cache/`, `AI_Data/`, `dist-release/`, `*.db`, `*.enc`, `*.dpapi`) are strictly excluded via `.gitignore`.

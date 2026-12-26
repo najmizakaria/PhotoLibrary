@@ -5,6 +5,7 @@ Cache/
 Database/
 AI_Data/
 GeoData/
+Quarantine/
 Logs/
 *.db
 *.db-wal
@@ -14,6 +15,13 @@ Logs/
 *.dpapi
 *.zst
 dist-release/
+
+# --- Secrets & Local Logs ---
+.env
+.env.*
+*.log
+*.pem
+*.key
 
 # --- Python Engine ---
 engine/.venv/

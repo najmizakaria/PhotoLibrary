@@ -31,7 +31,7 @@ def default_originals_root() -> Path:
     env_override = os.environ.get("PHOTOLIBRARY_ORIGINALS_DIR")
     if env_override:
         return Path(env_override).expanduser().resolve()
-    return Path("D:/PhotoLibrary/Library/Originals")
+    return (Path.home() / "Pictures").resolve()
 
 
 def recommended_threads_for_profile(profile: ResourceProfile) -> int:
